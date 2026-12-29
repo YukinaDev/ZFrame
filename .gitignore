@@ -1,0 +1,25 @@
+# Build outputs
+build/
+out/
+.vs/
+CMakeUserPresets.json
+
+# Binaries and debug symbols
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+
+# Runtime configuration and captures
+settings.ini
+*.mp4
+*.mkv
+*.png
+*.jpg
+selftest_report.txt
+
+# Editor files
+.vscode/
+.idea/
