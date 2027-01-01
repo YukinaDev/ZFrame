@@ -2,7 +2,7 @@
 #include <sstream>
 #include <cstring>
 
-namespace nvsnap {
+namespace zframe {
 
 namespace {
 using PFN_NvEncodeAPICreateInstance = NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
@@ -25,7 +25,7 @@ GUID GetPresetGuid(NvencPreset p) {
 
 std::wstring FormatNvencErr(const wchar_t* where, NVENCSTATUS st) {
     std::wstringstream ss;
-    ss << where << L" thất bại (NVENCSTATUS=" << static_cast<int>(st) << L").";
+    ss << where << L" failed (NVENCSTATUS=" << static_cast<int>(st) << L").";
     return ss.str();
 }
 } // namespace
@@ -74,7 +74,7 @@ bool NvencEncoder::Initialize(ID3D11Device* device, UINT width, UINT height, con
     Shutdown();
 
     if (!device || width == 0 || height == 0) {
-        errMsg = L"Thiết bị D3D11 hoặc độ phân giải không hợp lệ.";
+        errMsg = L"Invalid D3D11 device or resolution.";
         return false;
     }
 
@@ -85,7 +85,7 @@ bool NvencEncoder::Initialize(ID3D11Device* device, UINT width, UINT height, con
 
     m_dll = LoadLibraryW(L"nvEncodeAPI64.dll");
     if (!m_dll) {
-        errMsg = L"Không tìm thấy nvEncodeAPI64.dll. Hãy kiểm tra driver NVIDIA.";
+        errMsg = L"nvEncodeAPI64.dll not found. Please check your NVIDIA driver.";
         return false;
     }
 
@@ -93,7 +93,7 @@ bool NvencEncoder::Initialize(ID3D11Device* device, UINT width, UINT height, con
         GetProcAddress(m_dll, "NvEncodeAPICreateInstance")
     );
     if (!createFn) {
-        errMsg = L"Không tìm thấy NvEncodeAPICreateInstance.";
+        errMsg = L"NvEncodeAPICreateInstance export not found.";
         return false;
     }
 
@@ -239,7 +239,7 @@ bool NvencEncoder::Initialize(ID3D11Device* device, UINT width, UINT height, con
     for (int i = 0; i < kPoolSize; ++i) {
         HRESULT hr = device->CreateTexture2D(&td, nullptr, &m_pool[i].tex);
         if (FAILED(hr)) {
-            errMsg = L"Không thể tạo NV12 texture pool trên GPU.";
+            errMsg = L"Failed to create GPU NV12 texture pool.";
             return false;
         }
 
@@ -284,7 +284,7 @@ bool NvencEncoder::EncodeSlot(int slotIdx, int64_t pts100ns, std::vector<uint8_t
     outKeyFrame = false;
 
     if (!m_encoder || slotIdx < 0 || slotIdx >= kPoolSize || !m_pool[slotIdx].regPtr) {
-        errMsg = L"NVENC slot không hợp lệ.";
+        errMsg = L"Invalid NVENC texture slot.";
         return false;
     }
 
@@ -348,4 +348,4 @@ void NvencEncoder::Flush() {
     m_nvenc.nvEncEncodePicture(m_encoder, &pic);
 }
 
-} // namespace nvsnap
+} // namespace zframe

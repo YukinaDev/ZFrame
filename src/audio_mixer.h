@@ -6,7 +6,7 @@
 #include <atomic>
 #include <vector>
 
-namespace nvsnap {
+namespace zframe {
 
 struct AudioDeviceInfo {
     std::wstring id;
@@ -48,4 +48,4 @@ private:
     std::thread       m_thread;
 };
 
-} // namespace nvsnap
+} // namespace zframe

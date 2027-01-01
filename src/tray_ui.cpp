@@ -1,14 +1,16 @@
 #include "tray_ui.h"
+#include "error_log.h"
 #include "screenshot.h"
+#include "resource.h"
 #include <commctrl.h>
 #include <shlobj.h>
 #include <shellapi.h>
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
-#include <cmath>
+#include <cwchar>
 
-namespace nvsnap {
+namespace zframe {
 
 namespace {
 constexpr UINT WM_TRAYICON       = WM_APP + 1;
@@ -21,7 +23,8 @@ enum MenuId : UINT {
     IDM_RECORD     = 3002,
     IDM_OPEN_DIR   = 3003,
     IDM_SETTINGS   = 3004,
-    IDM_EXIT       = 3005
+    IDM_AUTOSTART  = 3005,
+    IDM_EXIT       = 3006
 };
 
 enum CtrlId : int {
@@ -47,7 +50,9 @@ enum CtrlId : int {
     IDC_CANCEL_BTN    = 4020,
     IDC_RES_COMBO     = 4021,
     IDC_RES_W         = 4022,
-    IDC_RES_H         = 4023
+    IDC_RES_H         = 4023,
+    IDC_ENC_COMBO     = 4024,
+    IDC_GPU_COMBO     = 4025
 };
 
 struct HotkeyOption {
@@ -75,6 +80,14 @@ int S(HWND hwnd, int px) {
     UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 96;
     return MulDiv(px, static_cast<int>(dpi), 96);
 }
+
+const wchar_t* CodecShortName(VideoCodec c) {
+    switch (c) {
+    case VideoCodec::AV1:  return L"AV1";
+    case VideoCodec::H264: return L"H.264";
+    default:               return L"HEVC";
+    }
+}
 } // namespace
 
 TrayApp::~TrayApp() {
@@ -83,69 +96,12 @@ TrayApp::~TrayApp() {
     Shell_NotifyIconW(NIM_DELETE, &m_nid);
     if (m_iconIdle) DestroyIcon(m_iconIdle);
     if (m_iconRec) DestroyIcon(m_iconRec);
+    if (m_iconBig) DestroyIcon(m_iconBig);
     m_hud.Shutdown();
     if (m_uiFont) DeleteObject(m_uiFont);
     if (m_settings) DestroyWindow(m_settings);
     if (m_hwnd) DestroyWindow(m_hwnd);
     g_app = nullptr;
-}
-
-HICON TrayApp::CreateAppIcon(bool recording) {
-    const int sz = 32;
-    BITMAPV5HEADER bi{};
-    bi.bV5Size = sizeof(bi);
-    bi.bV5Width = sz;
-    bi.bV5Height = -sz;
-    bi.bV5Planes = 1;
-    bi.bV5BitCount = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask   = 0x00FF0000;
-    bi.bV5GreenMask = 0x0000FF00;
-    bi.bV5BlueMask  = 0x000000FF;
-    bi.bV5AlphaMask = 0xFF000000;
-
-    HDC hdc = GetDC(nullptr);
-    uint32_t* px = nullptr;
-    HBITMAP hColor = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, reinterpret_cast<void**>(&px), nullptr, 0);
-    HBITMAP hMask = CreateBitmap(sz, sz, 1, 1, nullptr);
-    ReleaseDC(nullptr, hdc);
-
-    if (px) {
-        const float cx = 15.5f, cy = 15.5f;
-        for (int y = 0; y < sz; ++y) {
-            for (int x = 0; x < sz; ++x) {
-                float dx = x - cx, dy = y - cy;
-                // Rounded dark slate square badge
-                float rx = (std::max)(std::fabs(dx) - 8.5f, 0.0f);
-                float ry = (std::max)(std::fabs(dy) - 8.5f, 0.0f);
-                float dist = std::sqrt(rx * rx + ry * ry);
-                if (dist > 6.5f) {
-                    px[y * sz + x] = 0x00000000;
-                    continue;
-                }
-                uint32_t bg = 0xFF14181F;
-                float lensD = std::sqrt(dx * dx + dy * dy);
-                if (recording) {
-                    if (lensD < 7.2f) bg = 0xFFEF4444;
-                    else if (lensD < 9.5f) bg = 0xFF7F1D1D;
-                } else {
-                    if (lensD < 5.0f) bg = 0xFF76B900; // NVIDIA green core
-                    else if (lensD < 8.0f) bg = 0xFF283444;
-                    else if (lensD < 9.6f) bg = 0xFF76B900;
-                }
-                px[y * sz + x] = bg;
-            }
-        }
-    }
-
-    ICONINFO ii{};
-    ii.fIcon = TRUE;
-    ii.hbmMask = hMask;
-    ii.hbmColor = hColor;
-    HICON hIcon = CreateIconIndirect(&ii);
-    DeleteObject(hColor);
-    DeleteObject(hMask);
-    return hIcon;
 }
 
 bool TrayApp::Initialize(HINSTANCE hInst) {
@@ -160,7 +116,7 @@ bool TrayApp::Initialize(HINSTANCE hInst) {
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = MainWndProc;
     wc.hInstance = hInst;
-    wc.lpszClassName = L"NVSnapTrayClass";
+    wc.lpszClassName = L"ZFrameTrayClass";
     RegisterClassExW(&wc);
 
     WNDCLASSEXW swc{};
@@ -169,14 +125,20 @@ bool TrayApp::Initialize(HINSTANCE hInst) {
     swc.hInstance = hInst;
     swc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     swc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    swc.lpszClassName = L"NVSnapSettingsClass";
+    swc.lpszClassName = L"ZFrameSettingsClass";
     RegisterClassExW(&swc);
 
-    m_hwnd = CreateWindowExW(0, wc.lpszClassName, L"NVSnap", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
+    m_hwnd = CreateWindowExW(0, wc.lpszClassName, L"ZFrame", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
     if (!m_hwnd) return false;
 
-    m_iconIdle = CreateAppIcon(false);
-    m_iconRec  = CreateAppIcon(true);
+    int smCx = GetSystemMetrics(SM_CXSMICON);
+    int smCy = GetSystemMetrics(SM_CYSMICON);
+    int lgCx = GetSystemMetrics(SM_CXICON);
+    int lgCy = GetSystemMetrics(SM_CYICON);
+
+    m_iconIdle = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, smCx, smCy, LR_DEFAULTCOLOR));
+    m_iconRec  = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_REC_ICON), IMAGE_ICON, smCx, smCy, LR_DEFAULTCOLOR));
+    m_iconBig  = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, lgCx, lgCy, LR_DEFAULTCOLOR));
 
     ZeroMemory(&m_nid, sizeof(m_nid));
     m_nid.cbSize = sizeof(m_nid);
@@ -185,7 +147,7 @@ bool TrayApp::Initialize(HINSTANCE hInst) {
     m_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     m_nid.uCallbackMessage = WM_TRAYICON;
     m_nid.hIcon = m_iconIdle;
-    wcscpy_s(m_nid.szTip, L"NVSnap — Sẵn sàng");
+    wcscpy_s(m_nid.szTip, L"ZFrame - Ready");
     Shell_NotifyIconW(NIM_ADD, &m_nid);
 
     m_hud.Initialize(hInst);
@@ -219,18 +181,28 @@ void TrayApp::UnregisterHotkeys() {
 void TrayApp::UpdateTrayIcon() {
     bool rec = m_recorder.IsRecording();
     m_nid.hIcon = rec ? m_iconRec : m_iconIdle;
-    wcscpy_s(m_nid.szTip, rec ? L"NVSnap — Đang quay video..." : L"NVSnap — Sẵn sàng");
+    wcscpy_s(m_nid.szTip, rec ? L"ZFrame - Recording..." : L"ZFrame - Ready");
     m_nid.uFlags = NIF_ICON | NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &m_nid);
 }
 
-void TrayApp::ShowBalloon(const wchar_t* title, const wchar_t* text, DWORD iconFlag) {
-    if (!m_cfg.showNotification && iconFlag != NIIF_ERROR) return;
-    m_nid.uFlags = NIF_INFO;
-    m_nid.dwInfoFlags = iconFlag | NIIF_NOSOUND;
-    wcsncpy_s(m_nid.szInfoTitle, title, _TRUNCATE);
-    wcsncpy_s(m_nid.szInfo, text, _TRUNCATE);
-    Shell_NotifyIconW(NIM_MODIFY, &m_nid);
+void TrayApp::ToggleAutoStart() {
+    bool desired = !m_cfg.startWithWindows;
+    if (!AppConfig::SetStartupRegistry(desired)) {
+        LogError(L"StartupRegistry", L"Failed to update Windows startup registry entry.");
+        if (m_cfg.showNotification) {
+            m_hud.ShowToast(ToastKind::Error, L"Startup update failed", L"Could not update registry entry.", 3200);
+        }
+        return;
+    }
+    m_cfg.startWithWindows = desired;
+    if (m_cfg.showNotification) {
+        m_hud.ShowToast(
+            ToastKind::Success,
+            m_cfg.startWithWindows ? L"Startup enabled" : L"Startup disabled",
+            m_cfg.startWithWindows ? L"ZFrame will launch in the system tray" : L"Removed from Windows startup"
+        );
+    }
 }
 
 void TrayApp::DoScreenshot() {
@@ -242,12 +214,13 @@ void TrayApp::DoScreenshot() {
         if (m_cfg.showNotification) {
             const wchar_t* fmtStr = (m_cfg.screenshotFormat == ScreenshotFormat::PNG) ? L"PNG" : L"JPG";
             std::wstringstream ss;
-            ss << r.width << L"×" << r.height << L"  •  " << fmtStr;
-            if (m_cfg.copyToClipboard) ss << L"  •  Đã copy Clipboard";
-            m_hud.ShowToast(ToastKind::Success, L"Đã chụp màn hình", ss.str());
+            ss << r.width << L"x" << r.height << L"  -  " << fmtStr;
+            if (m_cfg.copyToClipboard) ss << L"  -  Copied";
+            m_hud.ShowToast(ToastKind::Success, L"Screenshot saved", ss.str());
         }
     } else {
-        m_hud.ShowToast(ToastKind::Error, L"Lỗi chụp màn hình", r.error, 3200);
+        LogError(L"Screenshot", r.error, L"dir=" + m_cfg.outputDir);
+        m_hud.ShowToast(ToastKind::Error, L"Screenshot failed", r.error, 3200);
     }
 }
 
@@ -257,12 +230,17 @@ void TrayApp::DoToggleRecord() {
         UpdateTrayIcon();
         m_hud.SetRecording(false);
         if (m_cfg.showNotification) {
-            unsigned long long totalSec = static_cast<unsigned long long>(st.durationSec);
-            wchar_t timeBuf[32]{};
-            swprintf_s(timeBuf, L"%02llu:%02llu", totalSec / 60ULL, totalSec % 60ULL);
-            std::wstringstream ss;
-            ss << timeBuf << L"  •  " << std::fixed << std::setprecision(1) << st.avgFps << L" FPS";
-            m_hud.ShowToast(ToastKind::SavedVideo, L"Đã lưu video", ss.str(), 2600);
+            if (!st.workerError.empty()) {
+                m_hud.ShowToast(ToastKind::Error, L"Recording finished with error", st.workerError, 3200);
+            } else {
+                unsigned long long totalSec = static_cast<unsigned long long>(st.durationSec);
+                wchar_t timeBuf[32]{};
+                swprintf_s(timeBuf, L"%02llu:%02llu", totalSec / 60ULL, totalSec % 60ULL);
+                std::wstringstream ss;
+                ss << timeBuf << L"  -  " << std::fixed << std::setprecision(1) << st.avgFps
+                   << L" FPS  -  " << CodecShortName(st.actualCodec);
+                m_hud.ShowToast(ToastKind::SavedVideo, L"Recording saved", ss.str(), 2400);
+            }
         }
     } else {
         std::wstring err;
@@ -276,14 +254,27 @@ void TrayApp::DoToggleRecord() {
                     static_cast<UINT>(GetSystemMetrics(SM_CYSCREEN)),
                     outW, outH
                 );
-                const wchar_t* codecName = (m_cfg.codec == VideoCodec::AV1) ? L"AV1" :
-                                           (m_cfg.codec == VideoCodec::H264) ? L"H.264" : L"HEVC";
                 std::wstringstream ss;
-                ss << codecName << L"  •  " << outW << L"×" << outH << L"  •  " << m_cfg.fps << L" FPS";
-                m_hud.ShowToast(ToastKind::Recording, L"Đang quay video", ss.str(), 2200);
+                ss << CodecShortName(m_recorder.GetActiveCodec()) << L"  -  "
+                   << outW << L"x" << outH << L"  -  " << m_cfg.fps << L" FPS  -  "
+                   << m_recorder.GetActiveEncoderName();
+                m_hud.ShowToast(ToastKind::Recording, L"Recording started", ss.str(), 1800);
             }
         } else {
-            m_hud.ShowToast(ToastKind::Error, L"Không thể bắt đầu quay", err, 3200);
+            UINT outW = 0, outH = 0;
+            m_cfg.ResolveOutputResolution(
+                static_cast<UINT>(GetSystemMetrics(SM_CXSCREEN)),
+                static_cast<UINT>(GetSystemMetrics(SM_CYSCREEN)),
+                outW, outH
+            );
+            std::wstringstream ctx;
+            ctx << L"gpu=" << (m_cfg.gpuAdapterId.empty() ? L"Auto" : m_cfg.gpuAdapterId)
+                << L" backend=" << static_cast<int>(m_cfg.encoderBackend)
+                << L" codec=" << CodecShortName(m_cfg.codec)
+                << L" fps=" << m_cfg.fps
+                << L" res=" << outW << L"x" << outH;
+            LogError(L"RecordStart", err, ctx.str());
+            m_hud.ShowToast(ToastKind::Error, L"Failed to start recording", err, 3200);
         }
     }
 }
@@ -294,20 +285,23 @@ void TrayApp::OpenOutputFolder() {
 }
 
 void TrayApp::ShowContextMenu() {
+    m_cfg.startWithWindows = AppConfig::GetStartupRegistry();
+
     HMENU menu = CreatePopupMenu();
     std::wstring hkShot = AppConfig::FormatHotkey(m_cfg.hotkeyScreenshotMods, m_cfg.hotkeyScreenshotVk);
     std::wstring hkRec  = AppConfig::FormatHotkey(m_cfg.hotkeyRecordMods, m_cfg.hotkeyRecordVk);
 
-    std::wstring shotLabel = L"Chụp màn hình\t" + hkShot;
-    std::wstring recLabel  = (m_recorder.IsRecording() ? L"Dừng quay video\t" : L"Bắt đầu quay video\t") + hkRec;
+    std::wstring shotLabel = L"Take Screenshot\t" + hkShot;
+    std::wstring recLabel  = (m_recorder.IsRecording() ? L"Stop Recording\t" : L"Start Recording\t") + hkRec;
 
     AppendMenuW(menu, MF_STRING, IDM_SCREENSHOT, shotLabel.c_str());
     AppendMenuW(menu, MF_STRING, IDM_RECORD, recLabel.c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_DIR, L"Mở thư mục lưu");
-    AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Cài đặt...");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_DIR, L"Open Captures Folder");
+    AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Settings...");
+    AppendMenuW(menu, MF_STRING | (m_cfg.startWithWindows ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Thoát");
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit");
 
     POINT pt{};
     GetCursorPos(&pt);
@@ -323,18 +317,24 @@ void TrayApp::ShowSettingsWindow() {
         return;
     }
 
+    m_cfg.startWithWindows = AppConfig::GetStartupRegistry();
     m_mics = AudioMixer::EnumerateMicDevices();
+    m_gpus = EnumerateGpuAdapters();
+    GpuAdapterInfo autoGpu = ResolveEncodeGpu(L"", m_gpus);
 
-    const int W = 490, H = 506;
+    const int W = 496, H = 578;
     m_settings = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
-        L"NVSnapSettingsClass",
-        L"Cài đặt NVSnap (NVENC Zero-Copy)",
+        L"ZFrameSettingsClass",
+        L"ZFrame Settings",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         CW_USEDEFAULT, CW_USEDEFAULT, W, H,
         nullptr, nullptr, m_hInst, nullptr
     );
     if (!m_settings) return;
+
+    if (m_iconBig)  SendMessageW(m_settings, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(m_iconBig));
+    if (m_iconIdle) SendMessageW(m_settings, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(m_iconIdle));
 
     UINT dpi = GetDpiForWindow(m_settings);
     if (m_uiFont) DeleteObject(m_uiFont);
@@ -351,74 +351,96 @@ void TrayApp::ShowSettingsWindow() {
     };
 
     // Output directory
-    make(L"STATIC", L"Thư mục lưu:", 0, 16, 16, 110, 20, -1);
-    make(L"EDIT", m_cfg.outputDir.c_str(), WS_BORDER | ES_AUTOHSCROLL, 128, 13, 270, 24, IDC_DIR_EDIT);
-    make(L"BUTTON", L"Chọn...", BS_PUSHBUTTON, 406, 13, 60, 24, IDC_DIR_BROWSE);
+    make(L"STATIC", L"Output Folder:", 0, 16, 16, 110, 20, -1);
+    make(L"EDIT", m_cfg.outputDir.c_str(), WS_BORDER | ES_AUTOHSCROLL, 128, 13, 272, 24, IDC_DIR_EDIT);
+    make(L"BUTTON", L"Browse...", BS_PUSHBUTTON, 408, 13, 64, 24, IDC_DIR_BROWSE);
+
+    // GPU selector (Auto priority or explicit adapter)
+    make(L"STATIC", L"GPU:", 0, 16, 52, 110, 20, -1);
+    HWND cbGpu = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 128, 48, 344, 160, IDC_GPU_COMBO);
+    std::wstring autoLabel = autoGpu.name.empty() ? L"Auto (Recommended)" : (L"Auto (" + autoGpu.name + L")");
+    SendMessageW(cbGpu, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(autoLabel.c_str()));
+    int gpuSel = 0;
+    for (size_t i = 0; i < m_gpus.size(); ++i) {
+        SendMessageW(cbGpu, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(m_gpus[i].displayLabel.c_str()));
+        if (!m_cfg.gpuAdapterId.empty() && m_gpus[i].id == m_cfg.gpuAdapterId) {
+            gpuSel = static_cast<int>(i + 1);
+        }
+    }
+    SendMessageW(cbGpu, CB_SETCURSEL, gpuSel, 0);
+
+    // Hardware Encoder backend
+    make(L"STATIC", L"Encoder:", 0, 16, 88, 110, 20, -1);
+    HWND cbEnc = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 128, 84, 344, 120, IDC_ENC_COMBO);
+    SendMessageW(cbEnc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Auto (NVIDIA NVENC / Intel QSV / AMD AMF)"));
+    SendMessageW(cbEnc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"NVIDIA NVENC (Direct Zero-Copy)"));
+    SendMessageW(cbEnc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Universal GPU (Intel / AMD / Media Foundation)"));
+    SendMessageW(cbEnc, CB_SETCURSEL, static_cast<WPARAM>(m_cfg.encoderBackend), 0);
 
     // Codec & FPS
-    make(L"STATIC", L"Codec NVENC:", 0, 16, 52, 110, 20, -1);
-    HWND cbCodec = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 128, 48, 206, 120, IDC_CODEC_COMBO);
-    SendMessageW(cbCodec, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"HEVC (H.265) — Khuyên dùng"));
-    SendMessageW(cbCodec, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"AV1 — RTX 40/50 Series"));
-    SendMessageW(cbCodec, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"H.264 — Tương thích cao"));
+    make(L"STATIC", L"Codec:", 0, 16, 124, 110, 20, -1);
+    HWND cbCodec = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 128, 120, 212, 120, IDC_CODEC_COMBO);
+    SendMessageW(cbCodec, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"HEVC (H.265) - Recommended"));
+    SendMessageW(cbCodec, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"AV1 (RTX 40/50 / Arc / RX 7000+)"));
+    SendMessageW(cbCodec, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"H.264 (Best Compatibility)"));
     SendMessageW(cbCodec, CB_SETCURSEL, static_cast<WPARAM>(m_cfg.codec), 0);
 
-    make(L"STATIC", L"FPS:", 0, 344, 52, 34, 20, -1);
-    HWND cbFps = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 380, 48, 86, 100, IDC_FPS_COMBO);
+    make(L"STATIC", L"FPS:", 0, 350, 124, 34, 20, -1);
+    HWND cbFps = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 386, 120, 86, 100, IDC_FPS_COMBO);
     SendMessageW(cbFps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"120"));
     SendMessageW(cbFps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"60"));
     SendMessageW(cbFps, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"30"));
     SendMessageW(cbFps, CB_SETCURSEL, m_cfg.fps == 120 ? 0 : (m_cfg.fps == 60 ? 1 : 2), 0);
 
     // Output resolution (GPU-scaled)
-    make(L"STATIC", L"Độ phân giải:", 0, 16, 88, 110, 20, -1);
-    HWND cbRes = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 128, 84, 206, 160, IDC_RES_COMBO);
-    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Gốc màn hình (Native)"));
-    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"3840 × 2160 (4K)"));
-    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"2560 × 1440 (2K)"));
-    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"1920 × 1080 (1080p)"));
-    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"1280 × 720 (720p)"));
-    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Tùy chỉnh (Custom)"));
+    make(L"STATIC", L"Resolution:", 0, 16, 160, 110, 20, -1);
+    HWND cbRes = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 128, 156, 212, 160, IDC_RES_COMBO);
+    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Native Display"));
+    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"3840 x 2160 (4K)"));
+    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"2560 x 1440 (1440p)"));
+    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"1920 x 1080 (1080p)"));
+    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"1280 x 720 (720p)"));
+    SendMessageW(cbRes, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Custom"));
     SendMessageW(cbRes, CB_SETCURSEL, static_cast<WPARAM>(m_cfg.resolutionMode), 0);
 
-    make(L"EDIT", std::to_wstring(m_cfg.customWidth).c_str(), WS_BORDER | ES_NUMBER, 344, 84, 52, 24, IDC_RES_W);
-    make(L"STATIC", L"×", SS_CENTER, 398, 88, 14, 20, -1);
-    make(L"EDIT", std::to_wstring(m_cfg.customHeight).c_str(), WS_BORDER | ES_NUMBER, 414, 84, 52, 24, IDC_RES_H);
+    make(L"EDIT", std::to_wstring(m_cfg.customWidth).c_str(), WS_BORDER | ES_NUMBER, 350, 156, 52, 24, IDC_RES_W);
+    make(L"STATIC", L"x", SS_CENTER, 404, 160, 14, 20, -1);
+    make(L"EDIT", std::to_wstring(m_cfg.customHeight).c_str(), WS_BORDER | ES_NUMBER, 420, 156, 52, 24, IDC_RES_H);
     UpdateResolutionControls();
 
     // Rate Control & Preset
-    make(L"STATIC", L"Chất lượng:", 0, 16, 124, 110, 20, -1);
-    HWND cbRc = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 128, 120, 86, 80, IDC_RC_COMBO);
+    make(L"STATIC", L"Rate Control:", 0, 16, 196, 110, 20, -1);
+    HWND cbRc = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 128, 192, 86, 80, IDC_RC_COMBO);
     SendMessageW(cbRc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"CQP"));
     SendMessageW(cbRc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"VBR"));
     SendMessageW(cbRc, CB_SETCURSEL, static_cast<WPARAM>(m_cfg.rateControl), 0);
 
-    make(L"STATIC", L"CQP:", 0, 224, 124, 36, 20, -1);
-    make(L"EDIT", std::to_wstring(m_cfg.cqp).c_str(), WS_BORDER | ES_NUMBER, 260, 120, 44, 24, IDC_CQP_EDIT);
+    make(L"STATIC", L"CQP:", 0, 224, 196, 36, 20, -1);
+    make(L"EDIT", std::to_wstring(m_cfg.cqp).c_str(), WS_BORDER | ES_NUMBER, 260, 192, 44, 24, IDC_CQP_EDIT);
 
-    make(L"STATIC", L"Mbps:", 0, 314, 124, 42, 20, -1);
-    make(L"EDIT", std::to_wstring(m_cfg.bitrateMbps).c_str(), WS_BORDER | ES_NUMBER, 358, 120, 48, 24, IDC_BITRATE_EDIT);
+    make(L"STATIC", L"Mbps:", 0, 316, 196, 42, 20, -1);
+    make(L"EDIT", std::to_wstring(m_cfg.bitrateMbps).c_str(), WS_BORDER | ES_NUMBER, 360, 192, 52, 24, IDC_BITRATE_EDIT);
 
-    make(L"STATIC", L"Preset NVENC:", 0, 16, 160, 110, 20, -1);
-    HWND cbPreset = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 128, 156, 240, 100, IDC_PRESET_COMBO);
-    SendMessageW(cbPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"P2 — Siêu nhanh"));
-    SendMessageW(cbPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"P4 — Cân bằng (Khuyên dùng)"));
-    SendMessageW(cbPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"P5 — Chất lượng cao"));
+    make(L"STATIC", L"Preset:", 0, 16, 232, 110, 20, -1);
+    HWND cbPreset = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 128, 228, 240, 100, IDC_PRESET_COMBO);
+    SendMessageW(cbPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"P2 - Fast"));
+    SendMessageW(cbPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"P4 - Balanced (Recommended)"));
+    SendMessageW(cbPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"P5 - High Quality"));
     SendMessageW(cbPreset, CB_SETCURSEL, static_cast<WPARAM>(m_cfg.preset), 0);
 
     // Audio
-    HWND chkSys = make(L"BUTTON", L"Thu âm thanh hệ thống / game (WASAPI Loopback)", BS_AUTOCHECKBOX, 16, 198, 420, 22, IDC_SYS_AUDIO);
+    HWND chkSys = make(L"BUTTON", L"Capture System / Game Audio (WASAPI Loopback)", BS_AUTOCHECKBOX, 16, 270, 420, 22, IDC_SYS_AUDIO);
     SendMessageW(chkSys, BM_SETCHECK, m_cfg.captureSystemAudio ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    HWND chkMic = make(L"BUTTON", L"Thu âm Microphone cùng lúc", BS_AUTOCHECKBOX, 16, 226, 240, 22, IDC_MIC_ENABLE);
+    HWND chkMic = make(L"BUTTON", L"Capture Microphone", BS_AUTOCHECKBOX, 16, 298, 210, 22, IDC_MIC_ENABLE);
     SendMessageW(chkMic, BM_SETCHECK, m_cfg.captureMic ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    make(L"STATIC", L"Âm lượng Mic (%):", 0, 270, 228, 120, 20, -1);
-    make(L"EDIT", std::to_wstring(m_cfg.micVolumePct).c_str(), WS_BORDER | ES_NUMBER, 396, 225, 70, 24, IDC_MIC_VOL);
+    make(L"STATIC", L"Mic Volume (%):", 0, 270, 300, 120, 20, -1);
+    make(L"EDIT", std::to_wstring(m_cfg.micVolumePct).c_str(), WS_BORDER | ES_NUMBER, 400, 297, 72, 24, IDC_MIC_VOL);
 
-    make(L"STATIC", L"Thiết bị Mic:", 0, 16, 260, 110, 20, -1);
-    HWND cbMic = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 128, 256, 338, 160, IDC_MIC_COMBO);
-    SendMessageW(cbMic, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Mặc định của Windows"));
+    make(L"STATIC", L"Microphone:", 0, 16, 332, 110, 20, -1);
+    HWND cbMic = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 128, 328, 344, 160, IDC_MIC_COMBO);
+    SendMessageW(cbMic, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Windows Default"));
     int micSel = 0;
     for (size_t i = 0; i < m_mics.size(); ++i) {
         SendMessageW(cbMic, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(m_mics[i].friendlyName.c_str()));
@@ -429,18 +451,18 @@ void TrayApp::ShowSettingsWindow() {
     SendMessageW(cbMic, CB_SETCURSEL, micSel, 0);
 
     // Screenshot options
-    make(L"STATIC", L"Định dạng ảnh:", 0, 16, 300, 110, 20, -1);
-    HWND cbFmt = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 128, 296, 140, 80, IDC_SHOT_FMT);
+    make(L"STATIC", L"Image Format:", 0, 16, 372, 110, 20, -1);
+    HWND cbFmt = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 128, 368, 140, 80, IDC_SHOT_FMT);
     SendMessageW(cbFmt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"PNG (Lossless)"));
-    SendMessageW(cbFmt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"JPG (95%)"));
+    SendMessageW(cbFmt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"JPEG (95%)"));
     SendMessageW(cbFmt, CB_SETCURSEL, static_cast<WPARAM>(m_cfg.screenshotFormat), 0);
 
-    HWND chkClip = make(L"BUTTON", L"Tự copy ảnh vào Clipboard", BS_AUTOCHECKBOX, 282, 298, 190, 22, IDC_SHOT_CLIP);
+    HWND chkClip = make(L"BUTTON", L"Copy to Clipboard", BS_AUTOCHECKBOX, 282, 370, 180, 22, IDC_SHOT_CLIP);
     SendMessageW(chkClip, BM_SETCHECK, m_cfg.copyToClipboard ? BST_CHECKED : BST_UNCHECKED, 0);
 
     // Hotkeys
-    make(L"STATIC", L"Phím chụp ảnh:", 0, 16, 338, 110, 20, -1);
-    HWND cbHkShot = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 128, 334, 120, 100, IDC_HK_SHOT);
+    make(L"STATIC", L"Screenshot Key:", 0, 16, 410, 110, 20, -1);
+    HWND cbHkShot = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 128, 406, 124, 100, IDC_HK_SHOT);
     int shotIdx = 0;
     for (int i = 0; i < ARRAYSIZE(kShotHotkeys); ++i) {
         SendMessageW(cbHkShot, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kShotHotkeys[i].label));
@@ -448,8 +470,8 @@ void TrayApp::ShowSettingsWindow() {
     }
     SendMessageW(cbHkShot, CB_SETCURSEL, shotIdx, 0);
 
-    make(L"STATIC", L"Phím quay:", 0, 262, 338, 76, 20, -1);
-    HWND cbHkRec = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 342, 334, 124, 100, IDC_HK_REC);
+    make(L"STATIC", L"Record Key:", 0, 264, 410, 80, 20, -1);
+    HWND cbHkRec = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 348, 406, 124, 100, IDC_HK_REC);
     int recIdx = 0;
     for (int i = 0; i < ARRAYSIZE(kRecHotkeys); ++i) {
         SendMessageW(cbHkRec, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kRecHotkeys[i].label));
@@ -458,14 +480,14 @@ void TrayApp::ShowSettingsWindow() {
     SendMessageW(cbHkRec, CB_SETCURSEL, recIdx, 0);
 
     // Misc
-    HWND chkToast = make(L"BUTTON", L"Hiện thông báo nhỏ khi chụp / quay", BS_AUTOCHECKBOX, 16, 372, 260, 22, IDC_TOAST);
+    HWND chkToast = make(L"BUTTON", L"Show floating notifications (excluded from capture)", BS_AUTOCHECKBOX, 16, 444, 360, 22, IDC_TOAST);
     SendMessageW(chkToast, BM_SETCHECK, m_cfg.showNotification ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    HWND chkAuto = make(L"BUTTON", L"Khởi động cùng Windows", BS_AUTOCHECKBOX, 16, 400, 240, 22, IDC_AUTOSTART);
+    HWND chkAuto = make(L"BUTTON", L"Start with Windows (minimized to system tray)", BS_AUTOCHECKBOX, 16, 472, 360, 22, IDC_AUTOSTART);
     SendMessageW(chkAuto, BM_SETCHECK, m_cfg.startWithWindows ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    make(L"BUTTON", L"Lưu cài đặt", BS_DEFPUSHBUTTON, 264, 432, 100, 30, IDC_SAVE_BTN);
-    make(L"BUTTON", L"Đóng", BS_PUSHBUTTON, 372, 432, 94, 30, IDC_CANCEL_BTN);
+    make(L"BUTTON", L"Save", BS_DEFPUSHBUTTON, 270, 504, 98, 30, IDC_SAVE_BTN);
+    make(L"BUTTON", L"Close", BS_PUSHBUTTON, 376, 504, 96, 30, IDC_CANCEL_BTN);
 
     RECT wr{ 0, 0, S(m_settings, W), S(m_settings, H) };
     AdjustWindowRectEx(&wr, GetWindowLongW(m_settings, GWL_STYLE), FALSE, GetWindowLongW(m_settings, GWL_EXSTYLE));
@@ -505,6 +527,15 @@ void TrayApp::SaveSettingsFromUI() {
     GetDlgItemTextW(m_settings, IDC_DIR_EDIT, buf, 1024);
     m_cfg.outputDir = buf;
 
+    int gpuSel = static_cast<int>(SendDlgItemMessageW(m_settings, IDC_GPU_COMBO, CB_GETCURSEL, 0, 0));
+    if (gpuSel <= 0 || gpuSel - 1 >= static_cast<int>(m_gpus.size())) {
+        m_cfg.gpuAdapterId.clear();
+    } else {
+        m_cfg.gpuAdapterId = m_gpus[gpuSel - 1].id;
+    }
+
+    m_cfg.encoderBackend = static_cast<EncoderBackend>(std::clamp(
+        static_cast<int>(SendDlgItemMessageW(m_settings, IDC_ENC_COMBO, CB_GETCURSEL, 0, 0)), 0, 2));
     m_cfg.codec = static_cast<VideoCodec>(SendDlgItemMessageW(m_settings, IDC_CODEC_COMBO, CB_GETCURSEL, 0, 0));
     int fpsSel = static_cast<int>(SendDlgItemMessageW(m_settings, IDC_FPS_COMBO, CB_GETCURSEL, 0, 0));
     m_cfg.fps = (fpsSel == 0) ? 120 : (fpsSel == 1 ? 60 : 30);
@@ -550,7 +581,7 @@ void TrayApp::SaveSettingsFromUI() {
     RegisterHotkeys();
     DestroyWindow(m_settings);
     m_settings = nullptr;
-    m_hud.ShowToast(ToastKind::Success, L"Đã lưu cài đặt", L"Các thay đổi đã có hiệu lực ngay.");
+    m_hud.ShowToast(ToastKind::Success, L"Settings saved", L"Changes take effect immediately.");
 }
 
 LRESULT CALLBACK TrayApp::MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -576,6 +607,7 @@ LRESULT CALLBACK TrayApp::MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case IDM_RECORD:     g_app->DoToggleRecord(); break;
         case IDM_OPEN_DIR:   g_app->OpenOutputFolder(); break;
         case IDM_SETTINGS:   g_app->ShowSettingsWindow(); break;
+        case IDM_AUTOSTART:  g_app->ToggleAutoStart(); break;
         case IDM_EXIT:       PostQuitMessage(0); break;
         }
         return 0;
@@ -637,4 +669,4 @@ LRESULT CALLBACK TrayApp::SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-} // namespace nvsnap
+} // namespace zframe

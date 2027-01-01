@@ -9,7 +9,7 @@
 #include <string>
 #include <thread>
 
-namespace nvsnap {
+namespace zframe {
 
 struct RecordStats {
     uint64_t framesEncoded = 0;
@@ -19,8 +19,15 @@ struct RecordStats {
     UINT     width         = 0;
     UINT     height        = 0;
     bool     fragmentedMp4 = false;
+    bool     crossGpuTransfer = false;
+    VideoCodec   actualCodec = VideoCodec::HEVC;
+    std::wstring encoderName;
+    std::wstring mftName;
     std::wstring filePath;
+    std::wstring captureAdapterName;
+    std::wstring encodeAdapterName;
     std::wstring adapterName;
+    std::wstring workerError;
 };
 
 class Recorder {
@@ -33,11 +40,18 @@ public:
 
     bool IsRecording() const { return m_recording.load(); }
     std::wstring GetCurrentFile() const { return m_currentFile; }
+    std::wstring GetActiveEncoderName() const { return m_activeEncoderName; }
+    VideoCodec   GetActiveCodec() const { return m_activeCodec; }
 
     // Safe to call while recording is active — reuses m_capture's latest GPU texture.
     ScreenshotResult CaptureScreenshotDuringRecording(const AppConfig& cfg, const std::wstring& customPath = L"");
 
 private:
+    bool InitMfNv12Pool(ID3D11Device* dev, UINT width, UINT height);
+    void ReleaseMfNv12Pool();
+    bool InitCrossGpuResources(LUID targetLuid, UINT width, UINT height, std::wstring& errMsg);
+    void ReleaseCrossGpuResources();
+    bool PrepareNv12ForEncode(ID3D11Texture2D* targetNv12Tex);
     void WorkerThread();
 
     AppConfig     m_cfg;
@@ -45,6 +59,18 @@ private:
     NvencEncoder  m_encoder;
     AudioMixer    m_audio;
     Mp4Writer     m_writer;
+
+    bool m_useNvencDirect = true;
+    bool m_crossGpu       = false;
+    std::wstring m_encodeAdapterName;
+    Microsoft::WRL::ComPtr<ID3D11Device>        m_encodeDevice;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_encodeContext;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>     m_capNv12Gpu;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>     m_capNv12Staging;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>     m_encNv12Staging;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>     m_mfNv12Pool[NvencEncoder::kPoolSize];
+    VideoCodec   m_activeCodec = VideoCodec::HEVC;
+    std::wstring m_activeEncoderName;
 
     std::atomic<bool>     m_recording{ false };
     std::atomic<bool>     m_stopFlag{ false };
@@ -58,4 +84,4 @@ private:
     std::wstring m_workerError;
 };
 
-} // namespace nvsnap
+} // namespace zframe

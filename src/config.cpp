@@ -4,12 +4,13 @@
 #include <algorithm>
 #include <cwchar>
 
-namespace nvsnap {
+namespace zframe {
 
 namespace {
-constexpr const wchar_t* kSection = L"NVSnap";
+constexpr const wchar_t* kSection = L"ZFrame";
 constexpr const wchar_t* kRunKey  = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr const wchar_t* kRunVal  = L"NVSnap";
+constexpr const wchar_t* kRunVal  = L"ZFrame";
+constexpr const wchar_t* kLegacyRunVal = L"NVSnap";
 
 std::wstring ReadStr(const std::wstring& ini, const wchar_t* key, const wchar_t* def) {
     wchar_t buf[1024]{};
@@ -47,7 +48,7 @@ std::wstring AppConfig::GetDefaultOutputDir() {
     PWSTR videos = nullptr;
     std::wstring dir;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &videos)) && videos) {
-        dir = std::wstring(videos) + L"\\NVSnap";
+        dir = std::wstring(videos) + L"\\ZFrame";
         CoTaskMemFree(videos);
     } else {
         dir = GetExeDir() + L"\\Captures";
@@ -99,13 +100,15 @@ bool AppConfig::SetStartupRegistry(bool enable) {
     if (enable) {
         wchar_t exePath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        std::wstring cmd = L"\"" + std::wstring(exePath) + L"\"";
+        std::wstring cmd = L"\"" + std::wstring(exePath) + L"\" --tray";
         DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
         ok = (RegSetValueExW(hKey, kRunVal, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()), bytes) == ERROR_SUCCESS);
     } else {
         LONG r = RegDeleteValueW(hKey, kRunVal);
         ok = (r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND);
     }
+    // Remove any legacy NVSnap startup entry so duplicates never remain.
+    RegDeleteValueW(hKey, kLegacyRunVal);
     RegCloseKey(hKey);
     return ok;
 }
@@ -154,6 +157,9 @@ AppConfig AppConfig::Load() {
     }
 
     cfg.outputDir = ReadStr(ini, L"OutputDir", cfg.outputDir.c_str());
+    int eb = ReadInt(ini, L"EncoderBackend", static_cast<int>(cfg.encoderBackend));
+    cfg.encoderBackend = static_cast<EncoderBackend>(std::clamp(eb, 0, 2));
+    cfg.gpuAdapterId = ReadStr(ini, L"GpuAdapter", L"");
     int c = ReadInt(ini, L"Codec", static_cast<int>(cfg.codec));
     cfg.codec = static_cast<VideoCodec>(std::clamp(c, 0, 2));
 
@@ -189,6 +195,8 @@ AppConfig AppConfig::Load() {
 bool AppConfig::Save() const {
     std::wstring ini = GetIniPath();
     WriteStr(ini, L"OutputDir", outputDir);
+    WriteInt(ini, L"EncoderBackend", static_cast<int>(encoderBackend));
+    WriteStr(ini, L"GpuAdapter", gpuAdapterId);
     WriteInt(ini, L"Codec", static_cast<int>(codec));
     WriteInt(ini, L"FPS", fps);
     WriteInt(ini, L"ResolutionMode", static_cast<int>(resolutionMode));
@@ -217,4 +225,4 @@ bool AppConfig::Save() const {
     return true;
 }
 
-} // namespace nvsnap
+} // namespace zframe

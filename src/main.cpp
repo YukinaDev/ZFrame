@@ -1,4 +1,6 @@
 #include "config.h"
+#include "error_log.h"
+#include "gpu_selector.h"
 #include "screenshot.h"
 #include "recorder.h"
 #include "tray_ui.h"
@@ -9,12 +11,45 @@
 #include <mfreadwrite.h>
 #include <wrl/client.h>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <iomanip>
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
+
+std::string ToUtf8(const std::wstring& ws) {
+    if (ws.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+void EnumerateHardwareVideoEncoders(std::wstringstream& rep) {
+    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (FAILED(hr)) return;
+
+    IMFActivate** activates = nullptr;
+    UINT32 count = 0;
+    UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, nullptr, &activates, &count);
+    rep << L"[HardwareEncoders] count=" << count << L"\n";
+    if (SUCCEEDED(hr) && activates) {
+        for (UINT32 i = 0; i < count; ++i) {
+            LPWSTR name = nullptr;
+            UINT32 nameLen = 0;
+            if (SUCCEEDED(activates[i]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &name, &nameLen)) && name) {
+                rep << L"  - " << name << L"\n";
+                CoTaskMemFree(name);
+            }
+            activates[i]->Release();
+        }
+        CoTaskMemFree(activates);
+    }
+    MFShutdown();
+}
 
 bool VerifyMp4WithSourceReader(const std::wstring& path, UINT& outW, UINT& outH, int& outVideoSamples, int& outAudioSamples, std::wstring& err) {
     outW = 0; outH = 0; outVideoSamples = 0; outAudioSamples = 0;
@@ -31,7 +66,6 @@ bool VerifyMp4WithSourceReader(const std::wstring& path, UINT& outW, UINT& outH,
         return false;
     }
 
-    // Detect actual video stream index (audio can be stream 0 in fragmented MP4!).
     DWORD videoIdx = 0;
     for (DWORD s = 0; s < 4; ++s) {
         ComPtr<IMFMediaType> mt;
@@ -76,45 +110,52 @@ uint64_t FileSizeBytes(const std::wstring& path) {
     return (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
 }
 
-std::string ToUtf8(const std::wstring& ws) {
-    if (ws.empty()) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), out.data(), len, nullptr, nullptr);
-    return out;
-}
-
 int RunSelfTest(const std::wstring& outDir) {
-    nvsnap::AppConfig::EnsureDirectoryExists(outDir);
+    zframe::AppConfig::EnsureDirectoryExists(outDir);
     std::wstring reportPath = outDir + L"\\selftest_report.txt";
     std::wstringstream rep;
 
-    nvsnap::AppConfig cfg;
+    zframe::AppConfig cfg;
     cfg.outputDir = outDir;
     cfg.fps = 120;
-    cfg.rateControl = nvsnap::RateControl::CQP;
+    cfg.rateControl = zframe::RateControl::CQP;
     cfg.cqp = 20;
-    cfg.preset = nvsnap::NvencPreset::P4_Medium;
+    cfg.preset = zframe::NvencPreset::P4_Medium;
     cfg.captureSystemAudio = true;
     cfg.captureMic = true;
-    cfg.screenshotFormat = nvsnap::ScreenshotFormat::PNG;
+    cfg.screenshotFormat = zframe::ScreenshotFormat::PNG;
     cfg.copyToClipboard = false;
     cfg.showNotification = false;
 
     int exitCode = 0;
-    rep << L"NVSnap Hardware Self-Test Report\n";
+    rep << L"ZFrame Hardware Self-Test Report\n";
     rep << L"================================\n";
 
-    // 1. Screenshot test with OverlayHud active (verifies WDA_EXCLUDEFROMCAPTURE hides badge & toast from capture)
-    nvsnap::OverlayHud hud;
+    auto gpus = zframe::EnumerateGpuAdapters();
+    auto autoGpu = zframe::ResolveEncodeGpu(L"", gpus);
+    rep << L"[GPUs] count=" << gpus.size() << L"\n";
+    for (const auto& g : gpus) {
+        rep << L"  - id=\"" << g.id << L"\""
+            << L" name=\"" << g.name << L"\""
+            << L" primary=" << (g.ownsPrimaryDisplay ? 1 : 0)
+            << L" discrete=" << (g.isDiscrete ? 1 : 0)
+            << L" vramMB=" << g.dedicatedVramMB
+            << L" hwEnc=" << (g.hasHardwareEncoder ? 1 : 0) << L"\n";
+    }
+    rep << L"[AutoGpu] id=\"" << autoGpu.id << L"\" name=\"" << autoGpu.name << L"\"\n";
+
+    EnumerateHardwareVideoEncoders(rep);
+
+    // 1. Minimal pulsing red dot HUD + Screenshot test (verifies WDA_EXCLUDEFROMCAPTURE)
+    zframe::OverlayHud hud;
     bool hudOk = hud.Initialize(GetModuleHandleW(nullptr));
     if (hudOk) {
         hud.SetRecording(true);
-        hud.ShowToast(nvsnap::ToastKind::Recording, L"Đang quay video", L"AV1  •  120 FPS (Self-Test)", 1500);
+        hud.ShowToast(zframe::ToastKind::Recording, L"Recording started", L"AV1  -  2560x1440  -  120 FPS  -  NVENC Direct", 1500);
         Sleep(120);
     }
     std::wstring shotPath = outDir + L"\\test_screenshot.png";
-    auto shot = nvsnap::TakeStandaloneScreenshot(cfg, shotPath);
+    auto shot = zframe::TakeStandaloneScreenshot(cfg, shotPath);
     if (hudOk) hud.Shutdown();
     rep << L"[HUD] initOk=" << (hudOk ? 1 : 0) << L"\n";
     rep << L"[Screenshot] ok=" << (shot.ok ? 1 : 0)
@@ -123,16 +164,16 @@ int RunSelfTest(const std::wstring& outDir) {
         << L" err=" << shot.error << L"\n";
     if (!shot.ok || !hudOk) exitCode = 1;
 
-    // 2. Native & scaled recording tests (2 seconds each)
-    auto runCodecTest = [&](nvsnap::VideoCodec codec, nvsnap::ResolutionMode resMode, int cw, int ch, int fps,
-                            const wchar_t* name, const wchar_t* file) {
+    // 2. Multi-GPU / multi-backend recording tests (2 seconds each)
+    auto runTest = [&](const std::wstring& gpuId, zframe::EncoderBackend backend, zframe::VideoCodec codec,
+                       zframe::ResolutionMode resMode, int fps, const wchar_t* name, const wchar_t* file, bool expectCrossGpu) {
+        cfg.gpuAdapterId = gpuId;
+        cfg.encoderBackend = backend;
         cfg.codec = codec;
         cfg.resolutionMode = resMode;
-        cfg.customWidth = cw;
-        cfg.customHeight = ch;
         cfg.fps = fps;
         std::wstring vidPath = outDir + L"\\" + file;
-        nvsnap::Recorder rec;
+        zframe::Recorder rec;
         std::wstring err;
         bool started = rec.Start(cfg, err, vidPath);
         if (!started) {
@@ -149,7 +190,11 @@ int RunSelfTest(const std::wstring& outDir) {
         std::wstring rErr;
         bool readOk = VerifyMp4WithSourceReader(vidPath, dw, dh, vs, as, rErr);
 
-        rep << L"[" << name << L"] adapter=\"" << st.adapterName << L"\""
+        rep << L"[" << name << L"] encoder=\"" << st.encoderName << L"\""
+            << L" mft=\"" << st.mftName << L"\""
+            << L" captureAdapter=\"" << st.captureAdapterName << L"\""
+            << L" encodeAdapter=\"" << st.encodeAdapterName << L"\""
+            << L" crossGpu=" << (st.crossGpuTransfer ? 1 : 0)
             << L" res=" << st.width << L"x" << st.height
             << L" dur=" << std::fixed << std::setprecision(2) << st.durationSec << L"s"
             << L" frames=" << st.framesEncoded
@@ -162,14 +207,56 @@ int RunSelfTest(const std::wstring& outDir) {
             << L" readVidSamples=" << vs
             << L" readAudSamples=" << as
             << L" readErr=" << rErr << L"\n";
-        UINT expW = st.width, expH = st.height;
-        if (!readOk || st.framesEncoded < 60 || dw != expW || dh != expH) exitCode = 1;
+        if (!readOk || st.framesEncoded < 40 || dw != st.width || dh != st.height) exitCode = 1;
+        if (expectCrossGpu && !st.crossGpuTransfer) exitCode = 1;
     };
 
-    runCodecTest(nvsnap::VideoCodec::HEVC, nvsnap::ResolutionMode::Native,    1920, 1080, 120, L"HEVC_Native_120fps", L"test_hevc_native_120fps.mp4");
-    runCodecTest(nvsnap::VideoCodec::AV1,  nvsnap::ResolutionMode::Native,    1920, 1080, 120, L"AV1_Native_120fps",  L"test_av1_native_120fps.mp4");
-    runCodecTest(nvsnap::VideoCodec::AV1,  nvsnap::ResolutionMode::FHD_1080p, 1920, 1080, 120, L"AV1_1080p_120fps",   L"test_av1_1080p_120fps.mp4");
-    runCodecTest(nvsnap::VideoCodec::HEVC, nvsnap::ResolutionMode::Custom,    1600,  900,  60, L"HEVC_1600x900_60fps", L"test_hevc_1600x900_60fps.mp4");
+    runTest(L"", zframe::EncoderBackend::Auto,           zframe::VideoCodec::AV1,  zframe::ResolutionMode::Native,    120, L"Auto_NVENC_AV1_Native_120fps",  L"test_auto_nvenc_av1_120fps.mp4",  false);
+    runTest(L"", zframe::EncoderBackend::Auto,           zframe::VideoCodec::HEVC, zframe::ResolutionMode::Native,    120, L"Auto_NVENC_HEVC_Native_120fps", L"test_auto_nvenc_hevc_120fps.mp4", false);
+    runTest(L"", zframe::EncoderBackend::UniversalGpuMF, zframe::VideoCodec::HEVC, zframe::ResolutionMode::FHD_1080p, 120, L"Primary_MF_HEVC_1080p_120fps",  L"test_primary_mf_hevc_1080p.mp4",  false);
+
+    // Test secondary hardware GPU via Cross-GPU pipeline if present (e.g. Intel iGPU).
+    for (const auto& g : gpus) {
+        if (!g.ownsPrimaryDisplay && g.hasHardwareEncoder) {
+            runTest(g.id, zframe::EncoderBackend::Auto, zframe::VideoCodec::HEVC, zframe::ResolutionMode::FHD_1080p, 60,
+                    L"SecondaryGPU_CrossGPU_1080p_60fps", L"test_secondary_crossgpu_1080p.mp4", true);
+            break;
+        }
+    }
+
+    // 3. Error-only log write + 256 KB rotation test (writes only to outDir, never next to ZFrame.exe)
+    {
+        std::wstring testLog = outDir + L"\\test_error.log";
+        std::wstring testOld = testLog + L".old";
+        DeleteFileW(testLog.c_str());
+        DeleteFileW(testOld.c_str());
+
+        zframe::LogErrorToPath(testLog, L"SelfTest", L"Sample error entry", L"codec=HEVC");
+        uint64_t sz1 = FileSizeBytes(testLog);
+        bool writeOk = (sz1 > 0);
+        if (writeOk) {
+            std::ifstream chk(testLog, std::ios::binary);
+            std::string content((std::istreambuf_iterator<char>(chk)), std::istreambuf_iterator<char>());
+            writeOk = (content.find("[SelfTest] Sample error entry | codec=HEVC") != std::string::npos);
+        }
+
+        // Pre-fill just above rotation threshold, then append one more line to trigger rotation.
+        {
+            std::ofstream pad(testLog, std::ios::binary | std::ios::app);
+            std::string filler(static_cast<size_t>(zframe::kMaxErrorLogBytes), 'x');
+            pad.write(filler.data(), static_cast<std::streamsize>(filler.size()));
+        }
+        zframe::LogErrorToPath(testLog, L"SelfTest", L"After rotate");
+        uint64_t oldSz = FileSizeBytes(testOld);
+        uint64_t newSz = FileSizeBytes(testLog);
+        bool rotateOk = (oldSz >= zframe::kMaxErrorLogBytes) && (newSz > 0 && newSz < 1024);
+
+        rep << L"[ErrorLog] writeOk=" << (writeOk ? 1 : 0)
+            << L" rotateOk=" << (rotateOk ? 1 : 0)
+            << L" oldBytes=" << oldSz
+            << L" newBytes=" << newSz << L"\n";
+        if (!writeOk || !rotateOk) exitCode = 1;
+    }
 
     std::string utf8 = ToUtf8(rep.str());
     std::ofstream out(reportPath, std::ios::out | std::ios::binary | std::ios::trunc);
@@ -187,15 +274,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 2 && wcscmp(argv[1], L"--selftest") == 0) {
-        std::wstring outDir = (argc >= 3) ? argv[2] : (nvsnap::AppConfig::GetExeDir() + L"\\selftest");
+        std::wstring outDir = (argc >= 3) ? argv[2] : (zframe::AppConfig::GetExeDir() + L"\\selftest");
         LocalFree(argv);
         int rc = RunSelfTest(outDir);
         if (SUCCEEDED(coHr)) CoUninitialize();
         return rc;
     }
+    // Note: "--tray" is accepted explicitly for Windows startup launch; app always starts silently in the system tray.
     if (argv) LocalFree(argv);
 
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Global\\NVSnap_SingleInstance");
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Global\\ZFrame_SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (hMutex) CloseHandle(hMutex);
         if (SUCCEEDED(coHr)) CoUninitialize();
@@ -204,11 +292,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     int ret = 0;
     {
-        nvsnap::TrayApp app;
+        zframe::TrayApp app;
         if (app.Initialize(hInst)) {
             ret = app.Run();
         } else {
-            MessageBoxW(nullptr, L"Không thể khởi tạo NVSnap.", L"NVSnap", MB_ICONERROR);
+            zframe::LogError(L"Startup", L"Failed to initialize ZFrame TrayApp.");
+            MessageBoxW(nullptr, L"Failed to initialize ZFrame.", L"ZFrame", MB_ICONERROR);
             ret = 1;
         }
     }

@@ -11,7 +11,7 @@
 
 using Microsoft::WRL::ComPtr;
 
-namespace nvsnap {
+namespace zframe {
 
 namespace {
 
@@ -309,4 +309,4 @@ void AudioMixer::ThreadMain() {
     if (SUCCEEDED(coHr)) CoUninitialize();
 }
 
-} // namespace nvsnap
+} // namespace zframe

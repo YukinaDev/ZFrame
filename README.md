@@ -1,23 +1,27 @@
-# NVSnap
+# ZFrame
 
-NVSnap is a lightweight, native Windows C++20 screenshot and screen recording utility designed around a zero-copy GPU pipeline (`DXGI Desktop Duplication` -> `D3D11 VideoProcessor` -> `NVIDIA NVENC`).
+ZFrame is a lightweight, native Windows C++20 screenshot and screen recording utility built on a multi-GPU hardware encoding pipeline supporting **NVIDIA**, **Intel**, and **AMD** graphics adapters (both integrated and discrete).
 
-It runs silently in the system tray as a single standalone executable (~400 KB) with no runtime dependencies, no game-process hooking, and no background media indexing or continuous SSD writes.
+It runs silently in the system tray as a single standalone executable with no runtime dependencies, no game-process hooking, and no background media indexing or continuous SSD writes.
 
 ## Key Features
 
-- **Zero-Copy GPU Video Pipeline**: Frames stay in VRAM from desktop capture through color conversion, scaling, and hardware encoding.
-- **NVIDIA NVENC Hardware Encoding**: Direct integration with `nvEncodeAPI64.dll` (API v12.2) supporting:
-  - `AV1` (RTX 40/50 series, fragmented MP4 container)
-  - `HEVC` (H.265)
-  - `H.264` (fragmented MP4 container)
-- **GPU-Accelerated Resolution Scaling**: Record at native display resolution, standard presets (`3840x2160`, `2560x1440`, `1920x1080`, `1280x720`), or custom even dimensions (`320..7680` x `240..4320`). Scaling is performed on GPU inside the same `ID3D11VideoProcessor` pass as BGRA-to-NV12 conversion.
+- **Universal Multi-GPU Selection**:
+  - **Improved Auto Priority (Default)**: Automatically selects the best encoding adapter in order: Primary Discrete GPU with HW encoder -> Best Discrete GPU with HW encoder (NVIDIA > AMD > Intel, then VRAM) -> Primary Integrated GPU with HW encoder -> Primary Display GPU -> Any hardware adapter.
+  - **Manual GPU Selector**: Explicitly pick any detected hardware GPU in Settings (`GPU`). Same-GPU encoding runs fully zero-copy in VRAM; selecting a secondary GPU enables cross-GPU NV12 staging transfer so you can offload encoding to an integrated or secondary discrete adapter.
+  - **Encoder Backends**: Auto-selects direct `nvEncodeAPI64.dll` (NVENC API v12.2) on NVIDIA GPUs and Media Foundation Hardware MFTs (`IMFDXGIDeviceManager` + `MFCreateDXGISurfaceBuffer`) on Intel (QuickSync / Arc) and AMD (iGPU / Radeon AMF). Manual backend override is also available.
+  - **Graceful Codec Fallback**: In Universal GPU mode, automatically falls back from the selected codec to `HEVC` and then `H.264` if an older GPU does not support AV1 or HEVC hardware encoding.
+- **Zero-Copy Primary GPU Pipeline**: When capturing and encoding on the same GPU, frames remain in VRAM from desktop capture through color conversion, resolution scaling, and hardware encoding.
+- **Supported Video Codecs**: `AV1`, `HEVC (H.265)`, and `H.264` with BT.709 color metadata and zero B-frames for low latency and monotonic timestamps.
+- **GPU-Accelerated Resolution Scaling**: Record at native display resolution, standard presets (`3840x2160`, `2560x1440`, `1920x1080`, `1280x720`), or custom even dimensions (`320..7680` x `240..4320`). Display crop aperture metadata ensures exact dimensions for non-CTU-aligned custom sizes.
 - **High Frame Rate Capture**: Supports `30`, `60`, and `120` FPS with high-resolution waitable timers and `CQP` or `VBR` rate control (`P2`, `P4`, `P5` presets).
 - **Crash-Resilient Output**: Uses fragmented MP4 (`fMP4`) where supported by Windows Media Foundation so recordings remain readable after unexpected termination.
 - **Dual WASAPI Audio Mixing**: Captures system/game audio (WASAPI Loopback) and optional microphone input simultaneously, resampled to 48 kHz stereo with soft limiting and encoded to 256 kbps AAC.
 - **Lossless Screenshots**: Captures native display resolution to PNG (lossless) or JPEG (95%), optionally copying to the clipboard. Safe to trigger while recording without opening a second DXGI duplication session.
-- **Non-Intrusive Visual Indicators**: Displays a subtle click-through `REC MM:SS` capsule and auto-fading toast notifications in the top-right corner, excluded from both screenshots and recordings via `WDA_EXCLUDEFROMCAPTURE`. No audio alerts and no DLL injection.
-- **Minimal Disk Activity**: Configuration is written only when you explicitly click Save in Settings. No gallery database, thumbnail cache, or telemetry log is created.
+- **Minimal Visual Indicators**: Displays a subtle click-through pulsing red dot in the top-right corner while recording and brief auto-fading toast notifications showing the active encoder. Both are excluded from screenshots and recordings via `WDA_EXCLUDEFROMCAPTURE`. No audio alerts and no DLL injection.
+- **Start with Windows (System Tray)**: Toggle directly from the tray context menu or Settings dialog. Launches silently into the system tray using the `--tray` flag (and automatically clears legacy `NVSnap` startup entries).
+- **Minimal Disk Activity**: Configuration is written only when you explicitly click Save in Settings. No gallery database, thumbnail cache, or telemetry log is created. When running error-free, no log file is written at all.
+- **Error-Only Logging**: Failures (startup, screenshot, recording start, audio init, encoder/writer errors, or finalization errors) append a timestamped UTF-8 entry to `zframe_error.log` alongside `ZFrame.exe`. Worker errors are capped at 3 entries per session to prevent repeated writes, and the file automatically rotates to `zframe_error.log.old` at 256 KB.
 
 ## Architecture
 
@@ -34,7 +38,10 @@ ID3D11Texture2D (BGRA, VRAM)
     |
     +--> Video Recording Hotkey
              D3D11 VideoProcessor (BGRA Full -> NV12 BT.709 Studio + GPU Scale)
-                 -> NVIDIA NVENC (AV1 / HEVC / H.264, zero B-frames)
+                 -> Same GPU: Zero-Copy VRAM handoff
+                 -> Secondary GPU (manual choice): NV12 staging transfer
+                 -> NVIDIA NVENC Direct (AV1 / HEVC / H.264)
+                    OR Universal GPU MF HW MFT (Intel QSV / AMD AMF / NVIDIA MF)
                  -> WASAPI Loopback + Mic (48 kHz stereo PCM -> AAC 256 kbps)
                  -> Media Foundation SinkWriter (fMP4 / MP4)
 ```
@@ -42,14 +49,16 @@ ID3D11Texture2D (BGRA, VRAM)
 ## Requirements
 
 - Windows 10 (2004 or later) or Windows 11 (64-bit)
-- NVIDIA GPU with NVENC support and up-to-date display driver (`nvEncodeAPI64.dll`)
-- `AV1` encoding requires an NVIDIA RTX 40-series or newer GPU
+- Hardware-accelerated GPU with up-to-date display driver:
+  - **NVIDIA**: NVENC support (`nvEncodeAPI64.dll`); `AV1` requires RTX 40-series or newer
+  - **Intel**: QuickSync Video (integrated or Arc discrete); install the HEVC/AV1 Video Extension if required by Windows Media Foundation
+  - **AMD**: Radeon AMF (integrated or discrete)
 
 ## Quick Start
 
-1. Download `NVSnap.exe` (or `NVSnap-v1.0.0-win64.zip`) from the Releases page.
-2. Run `NVSnap.exe`. The application resides in the Windows system tray.
-3. Right-click the tray icon to open the menu, or double-click it to open Settings.
+1. Download `ZFrame.exe` (or the release archive) from the Releases page.
+2. Run `ZFrame.exe`. The application resides silently in the Windows system tray.
+3. Right-click the tray icon to open the menu (including quick toggle for **Start with Windows**), or double-click it to open Settings.
 
 ### Default Hotkeys
 
@@ -62,11 +71,13 @@ Alternative hotkeys can be selected in the Settings window (`Alt + F2`, `PrtSc`,
 
 ## Configuration
 
-Settings are stored in `settings.ini` alongside `NVSnap.exe`. The file is created only when you click Save in the Settings dialog.
+Settings are stored in `settings.ini` alongside `ZFrame.exe`. The file is created only when you click Save in the Settings dialog.
 
 | Key | Description | Default |
 | :--- | :--- | :--- |
-| `OutputDir` | Destination folder for screenshots and videos | `%USERPROFILE%\Videos\NVSnap` |
+| `OutputDir` | Destination folder for screenshots and videos | `%USERPROFILE%\Videos\ZFrame` |
+| `GpuAdapter` | Reboot-stable GPU ID (`VVVV:DDDD:Name`), or empty for Auto priority | `""` |
+| `EncoderBackend` | `0` = Auto, `1` = NVIDIA NVENC Direct, `2` = Universal GPU (MF HW) | `0` |
 | `Codec` | `0` = HEVC, `1` = AV1, `2` = H.264 | `0` |
 | `FPS` | Target frame rate (`30`, `60`, `120`) | `120` |
 | `ResolutionMode` | `0` = Native, `1` = 4K, `2` = 1440p, `3` = 1080p, `4` = 720p, `5` = Custom | `0` |
@@ -84,7 +95,9 @@ Settings are stored in `settings.ini` alongside `NVSnap.exe`. The file is create
 | `CopyToClipboard` | Copy captured screenshots to the clipboard (`0`/`1`) | `1` |
 | `ShowNotification` | Show non-capturable floating HUD notifications (`0`/`1`) | `1` |
 
-Note: Screenshots are always saved at the primary monitor's native resolution regardless of the video output resolution setting.
+Command-line flags:
+- `--tray`: Launch silently into the system tray (used automatically by the Start with Windows registry entry).
+- `--selftest <dir>`: Run automated hardware verification (including GPU enumeration, primary zero-copy encoding, and secondary cross-GPU encoding when present) and write `selftest_report.txt` to `<dir>`.
 
 ## Building from Source
 
@@ -103,14 +116,14 @@ cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-The standalone binary is produced at `build\NVSnap.exe`. It links statically against the MSVC runtime (`/MT`).
+The standalone binary is produced at `build\ZFrame.exe` with embedded multi-resolution icons (`res\zframe.ico`, `res\zframe_rec.ico`) and static MSVC runtime (`/MT`).
 
 ## Hardware Self-Test
 
-NVSnap includes a non-interactive hardware verification mode that tests the HUD overlay, native PNG capture, NVENC encoding (native, preset-scaled, and custom resolutions), WASAPI audio mixing, and Media Foundation MP4 readability:
+ZFrame includes a non-interactive hardware verification mode that enumerates detected GPUs and hardware video encoder MFTs, tests the minimal pulsing red dot HUD, verifies native PNG capture, tests primary GPU zero-copy recording, and tests cross-GPU recording if a secondary hardware GPU is installed:
 
 ```bat
-build\NVSnap.exe --selftest C:\path\to\test_output
+build\ZFrame.exe --selftest C:\path\to\test_output
 ```
 
 Results are written to `selftest_report.txt` in the specified output directory, and the process exits with code `0` on success.
@@ -120,7 +133,8 @@ Results are written to `selftest_report.txt` in the specified output directory, 
 - SDR capture only (no HDR-to-SDR tone mapping or 10-bit P010 pipeline yet).
 - Captures the primary display monitor.
 - Audio tracks (system audio and microphone) are mixed into a single stereo AAC stream.
-- On some Windows builds, Media Foundation's fragmented MP4 muxer rejects Annex-B HEVC sequence headers; NVSnap automatically falls back to standard MP4 for HEVC while preserving `fMP4` for AV1 and H.264.
+- On some Windows builds, Media Foundation's fragmented MP4 muxer rejects Annex-B HEVC sequence headers; ZFrame automatically falls back to standard MP4 for HEVC while preserving `fMP4` for AV1 and H.264.
+- When manually selecting a secondary GPU that does not own the primary monitor, frames pass through NV12 staging memory across PCIe/system RAM, which carries higher bandwidth overhead than same-GPU zero-copy mode.
 
 ## License
 

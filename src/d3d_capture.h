@@ -7,7 +7,7 @@
 #include <mutex>
 #include <string>
 
-namespace nvsnap {
+namespace zframe {
 
 class D3DCapture {
 public:
@@ -23,7 +23,9 @@ public:
     UINT                 GetHeight()       const { return m_height; }
     UINT                 GetOutputWidth()  const { return m_outWidth; }
     UINT                 GetOutputHeight() const { return m_outHeight; }
-    const std::wstring&  GetAdapterName() const { return m_adapterName; }
+    UINT                 GetVendorId()     const { return m_vendorId; }
+    LUID                 GetAdapterLuid()  const { return m_adapterLuid; }
+    const std::wstring&  GetAdapterName()  const { return m_adapterName; }
     const RECT&          GetDesktopRect() const { return m_desktopRect; }
 
     // Attempts to acquire a new frame from DXGI Desktop Duplication within timeoutMs.
@@ -61,6 +63,8 @@ private:
     UINT         m_height    = 0;
     UINT         m_outWidth  = 0;
     UINT         m_outHeight = 0;
+    UINT         m_vendorId  = 0;
+    LUID         m_adapterLuid{};
     RECT         m_desktopRect{};
     std::wstring m_adapterName;
     bool         m_hasFrame = false;
@@ -68,4 +72,4 @@ private:
     std::mutex   m_frameMutex;
 };
 
-} // namespace nvsnap
+} // namespace zframe

@@ -5,7 +5,7 @@
 
 using Microsoft::WRL::ComPtr;
 
-namespace nvsnap {
+namespace zframe {
 
 namespace {
 
@@ -14,7 +14,7 @@ std::wstring BuildScreenshotPath(const AppConfig& cfg) {
     GetLocalTime(&st);
     const wchar_t* ext = (cfg.screenshotFormat == ScreenshotFormat::PNG) ? L"png" : L"jpg";
     wchar_t file[128]{};
-    swprintf_s(file, L"NVSnap_%04u%02u%02u_%02u%02u%02u_%03u.%s",
+    swprintf_s(file, L"ZFrame_%04u%02u%02u_%02u%02u%02u_%03u.%s",
         st.wYear, st.wMonth, st.wDay,
         st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, ext);
     return cfg.outputDir + L"\\" + file;
@@ -63,20 +63,20 @@ bool WriteImageWithWIC(const std::wstring& path, ScreenshotFormat fmt, UINT w, U
         CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)
     );
     if (FAILED(hr)) {
-        err = L"Không thể khởi tạo WICImagingFactory.";
+        err = L"Failed to initialize WICImagingFactory.";
         return false;
     }
 
     ComPtr<IWICStream> stream;
     hr = wic->CreateStream(&stream);
     if (FAILED(hr)) {
-        err = L"WIC CreateStream thất bại.";
+        err = L"WIC CreateStream failed.";
         return false;
     }
 
     hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
     if (FAILED(hr)) {
-        err = L"Không thể tạo file ảnh đầu ra.";
+        err = L"Failed to create output image file.";
         return false;
     }
 
@@ -84,13 +84,13 @@ bool WriteImageWithWIC(const std::wstring& path, ScreenshotFormat fmt, UINT w, U
     ComPtr<IWICBitmapEncoder> encoder;
     hr = wic->CreateEncoder(containerGuid, nullptr, &encoder);
     if (FAILED(hr)) {
-        err = L"WIC CreateEncoder thất bại.";
+        err = L"WIC CreateEncoder failed.";
         return false;
     }
 
     hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
     if (FAILED(hr)) {
-        err = L"WIC encoder Initialize thất bại.";
+        err = L"WIC encoder Initialize failed.";
         return false;
     }
 
@@ -98,7 +98,7 @@ bool WriteImageWithWIC(const std::wstring& path, ScreenshotFormat fmt, UINT w, U
     ComPtr<IPropertyBag2> props;
     hr = encoder->CreateNewFrame(&frame, &props);
     if (FAILED(hr)) {
-        err = L"WIC CreateNewFrame thất bại.";
+        err = L"WIC CreateNewFrame failed.";
         return false;
     }
 
@@ -114,13 +114,13 @@ bool WriteImageWithWIC(const std::wstring& path, ScreenshotFormat fmt, UINT w, U
 
     hr = frame->Initialize(props.Get());
     if (FAILED(hr)) {
-        err = L"WIC frame Initialize thất bại.";
+        err = L"WIC frame Initialize failed.";
         return false;
     }
 
     hr = frame->SetSize(w, h);
     if (FAILED(hr)) {
-        err = L"WIC SetSize thất bại.";
+        err = L"WIC SetSize failed.";
         return false;
     }
 
@@ -146,14 +146,14 @@ bool WriteImageWithWIC(const std::wstring& path, ScreenshotFormat fmt, UINT w, U
     }
 
     if (FAILED(hr)) {
-        err = L"WIC WritePixels/WriteSource thất bại.";
+        err = L"WIC WritePixels/WriteSource failed.";
         return false;
     }
 
     hr = frame->Commit();
     if (SUCCEEDED(hr)) hr = encoder->Commit();
     if (FAILED(hr)) {
-        err = L"WIC Commit thất bại.";
+        err = L"WIC Commit failed.";
         return false;
     }
 
@@ -232,7 +232,7 @@ ScreenshotResult FallbackBitBltScreenshot(const AppConfig& cfg, const std::wstri
         if (hBmp) DeleteObject(hBmp);
         DeleteDC(hdcMem);
         ReleaseDC(nullptr, hdcScreen);
-        res.error = L"BitBlt fallback không thể tạo DIBSection.";
+        res.error = L"BitBlt fallback failed to create DIBSection.";
         return res;
     }
 
@@ -256,14 +256,14 @@ ScreenshotResult SaveScreenshotFromCapture(D3DCapture& capture, const AppConfig&
     ComPtr<ID3D11Texture2D> staging;
     UINT w = 0, h = 0;
     if (!capture.CopyLastFrameToStaging(staging, w, h)) {
-        res.error = L"Chưa có khung hình nào để chụp.";
+        res.error = L"No captured frame available.";
         return res;
     }
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     HRESULT hr = capture.GetContext()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr)) {
-        res.error = L"Map staging texture thất bại.";
+        res.error = L"Failed to map staging texture.";
         return res;
     }
 
@@ -288,4 +288,4 @@ ScreenshotResult TakeStandaloneScreenshot(const AppConfig& cfg, const std::wstri
     return FallbackBitBltScreenshot(cfg, customPath);
 }
 
-} // namespace nvsnap
+} // namespace zframe

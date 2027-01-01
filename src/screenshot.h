@@ -3,7 +3,7 @@
 #include "d3d_capture.h"
 #include <string>
 
-namespace nvsnap {
+namespace zframe {
 
 struct ScreenshotResult {
     bool         ok = false;
@@ -19,4 +19,4 @@ ScreenshotResult SaveScreenshotFromCapture(D3DCapture& capture, const AppConfig&
 // Standalone screenshot (uses short-lived D3DCapture with clean BitBlt fallback if desktop has no damage update).
 ScreenshotResult TakeStandaloneScreenshot(const AppConfig& cfg, const std::wstring& customPath = L"");
 
-} // namespace nvsnap
+} // namespace zframe

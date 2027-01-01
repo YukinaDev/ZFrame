@@ -1,19 +1,20 @@
 #include "overlay_hud.h"
 #include <objidl.h>
 #include <gdiplus.h>
-#include <cwchar>
+#include <cmath>
 #include <algorithm>
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
 #endif
 
-namespace nvsnap {
+namespace zframe {
 
 namespace {
 constexpr UINT_PTR kTimerBadge = 1;
 constexpr UINT_PTR kTimerToast = 2;
 constexpr UINT     kFadeMs     = 220;
+constexpr double   kTwoPi      = 6.283185307179586;
 
 OverlayHud* g_hud = nullptr;
 
@@ -30,14 +31,14 @@ void AddRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, floa
 
 Gdiplus::Color AccentForToast(ToastKind kind) {
     switch (kind) {
-    case ToastKind::Recording:  return Gdiplus::Color(255, 239, 68, 68);   // red #EF4444
-    case ToastKind::SavedVideo: return Gdiplus::Color(255, 96, 165, 250);  // sky #60A5FA
-    case ToastKind::Error:      return Gdiplus::Color(255, 248, 113, 113); // coral #F87171
-    default:                    return Gdiplus::Color(255, 74, 222, 128);  // green #4ADE80
+    case ToastKind::Recording:  return Gdiplus::Color(255, 239, 68, 68);
+    case ToastKind::SavedVideo: return Gdiplus::Color(255, 96, 165, 250);
+    case ToastKind::Error:      return Gdiplus::Color(255, 248, 113, 113);
+    default:                    return Gdiplus::Color(255, 16, 185, 129);
     }
 }
 
-void PushLayeredBitmap(HWND hwnd, HDC memDc, HBITMAP hBmp, int x, int y, int w, int h, BYTE globalAlpha) {
+void PushLayeredBitmap(HWND hwnd, HDC memDc, int x, int y, int w, int h, BYTE globalAlpha) {
     POINT ptSrc{ 0, 0 };
     POINT ptDst{ x, y };
     SIZE  sz{ w, h };
@@ -50,11 +51,9 @@ void PushLayeredBitmap(HWND hwnd, HDC memDc, HBITMAP hBmp, int x, int y, int w, 
 }
 
 UINT GetPrimaryDpi() {
-    HMONITOR hMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
     HDC hdc = GetDC(nullptr);
     UINT dpi = hdc ? static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSX)) : 96;
     if (hdc) ReleaseDC(nullptr, hdc);
-    (void)hMon;
     return (dpi >= 96) ? dpi : 96;
 }
 } // namespace
@@ -83,22 +82,22 @@ bool OverlayHud::Initialize(HINSTANCE hInst) {
     bc.cbSize = sizeof(bc);
     bc.lpfnWndProc = BadgeWndProc;
     bc.hInstance = hInst;
-    bc.lpszClassName = L"NVSnapHudBadge";
+    bc.lpszClassName = L"ZFrameHudDot";
     RegisterClassExW(&bc);
 
     WNDCLASSEXW tc{};
     tc.cbSize = sizeof(tc);
     tc.lpfnWndProc = ToastWndProc;
     tc.hInstance = hInst;
-    tc.lpszClassName = L"NVSnapHudToast";
+    tc.lpszClassName = L"ZFrameHudToast";
     RegisterClassExW(&tc);
 
     const DWORD exStyle = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
-    m_badgeWnd = CreateWindowExW(exStyle, bc.lpszClassName, L"", WS_POPUP, 0, 0, Scale(124), Scale(34), nullptr, nullptr, hInst, nullptr);
-    m_toastWnd = CreateWindowExW(exStyle, tc.lpszClassName, L"", WS_POPUP, 0, 0, Scale(310), Scale(54), nullptr, nullptr, hInst, nullptr);
+    m_badgeWnd = CreateWindowExW(exStyle, bc.lpszClassName, L"", WS_POPUP, 0, 0, Scale(18), Scale(18), nullptr, nullptr, hInst, nullptr);
+    m_toastWnd = CreateWindowExW(exStyle, tc.lpszClassName, L"", WS_POPUP, 0, 0, Scale(296), Scale(48), nullptr, nullptr, hInst, nullptr);
 
-    // Exclude both indicator windows from screenshots and video captures (Windows 10 2004+ / Windows 11).
+    // Exclude both indicator windows from screenshots and recordings.
     if (m_badgeWnd) SetWindowDisplayAffinity(m_badgeWnd, WDA_EXCLUDEFROMCAPTURE);
     if (m_toastWnd) SetWindowDisplayAffinity(m_toastWnd, WDA_EXCLUDEFROMCAPTURE);
 
@@ -128,19 +127,20 @@ void OverlayHud::Shutdown() {
 void OverlayHud::PositionBadge() {
     if (!m_badgeWnd) return;
     int sw = GetSystemMetrics(SM_CXSCREEN);
-    int w = Scale(124);
-    int x = sw - w - Scale(24);
-    int y = Scale(24);
-    SetWindowPos(m_badgeWnd, HWND_TOPMOST, x, y, w, Scale(34), SWP_NOACTIVATE);
+    int s = Scale(18);
+    int x = sw - s - Scale(18);
+    int y = Scale(18);
+    SetWindowPos(m_badgeWnd, HWND_TOPMOST, x, y, s, s, SWP_NOACTIVATE);
 }
 
 void OverlayHud::PositionToast() {
     if (!m_toastWnd) return;
     int sw = GetSystemMetrics(SM_CXSCREEN);
-    int w = Scale(310);
-    int x = sw - w - Scale(24);
-    int y = m_recording ? Scale(68) : Scale(24);
-    SetWindowPos(m_toastWnd, HWND_TOPMOST, x, y, w, Scale(54), SWP_NOACTIVATE);
+    int w = Scale(296);
+    int h = Scale(48);
+    int x = sw - w - Scale(18);
+    int y = m_recording ? Scale(44) : Scale(18);
+    SetWindowPos(m_toastWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 }
 
 void OverlayHud::SetRecording(bool recording) {
@@ -150,11 +150,10 @@ void OverlayHud::SetRecording(bool recording) {
     if (recording) {
         m_dpi = GetPrimaryDpi();
         m_recStartMs = GetTickCount64();
-        m_pulseOn = true;
         PositionBadge();
         RenderBadge();
         ShowWindow(m_badgeWnd, SW_SHOWNOACTIVATE);
-        SetTimer(m_badgeWnd, kTimerBadge, 500, nullptr);
+        SetTimer(m_badgeWnd, kTimerBadge, 60, nullptr);
     } else {
         KillTimer(m_badgeWnd, kTimerBadge);
         ShowWindow(m_badgeWnd, SW_HIDE);
@@ -185,18 +184,22 @@ void OverlayHud::ShowToast(ToastKind kind, const std::wstring& title, const std:
 void OverlayHud::RenderBadge() {
     if (!m_badgeWnd) return;
 
-    int w = Scale(124);
-    int h = Scale(34);
+    int s = Scale(18);
     int sw = GetSystemMetrics(SM_CXSCREEN);
-    int xPos = sw - w - Scale(24);
-    int yPos = Scale(24);
+    int xPos = sw - s - Scale(18);
+    int yPos = Scale(18);
+
+    // Smooth 1.4s sine breathing pulse between alpha 105 and 255.
+    double elapsedSec = static_cast<double>(GetTickCount64() - m_recStartMs) / 1000.0;
+    double wave = 0.5 + 0.5 * std::cos(elapsedSec * kTwoPi / 1.4);
+    BYTE dotAlpha = static_cast<BYTE>(105.0 + 150.0 * wave);
 
     HDC screenDc = GetDC(nullptr);
     HDC memDc = CreateCompatibleDC(screenDc);
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biWidth = s;
+    bi.bmiHeader.biHeight = -s;
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
@@ -207,44 +210,28 @@ void OverlayHud::RenderBadge() {
     if (bits) {
         Gdiplus::Graphics g(memDc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
         g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-        // Full capsule dark translucent pill (#CC121418) + subtle 1px border (#38FFFFFF)
-        Gdiplus::GraphicsPath path;
-        AddRoundedRect(path, 0.5f, 0.5f, static_cast<float>(w - 1), static_cast<float>(h - 1), static_cast<float>(h) * 0.5f);
-        Gdiplus::SolidBrush bg(Gdiplus::Color(204, 18, 20, 24));
-        g.FillPath(&bg, &path);
-        Gdiplus::Pen border(Gdiplus::Color(56, 255, 255, 255), 1.0f);
-        g.DrawPath(&border, &path);
+        float cx = static_cast<float>(s) * 0.5f;
+        float cy = static_cast<float>(s) * 0.5f;
 
-        // Pulsing red recording dot
-        float dotSz = static_cast<float>(Scale(10));
-        float dotX = static_cast<float>(Scale(14));
-        float dotY = (static_cast<float>(h) - dotSz) * 0.5f;
-        BYTE dotAlpha = m_pulseOn ? 255 : 130;
-        Gdiplus::SolidBrush dotGlow(Gdiplus::Color(static_cast<BYTE>(dotAlpha / 3), 239, 68, 68));
-        g.FillEllipse(&dotGlow, dotX - 2.0f, dotY - 2.0f, dotSz + 4.0f, dotSz + 4.0f);
+        // Soft outer glow halo
+        float haloR = static_cast<float>(Scale(8));
+        Gdiplus::SolidBrush halo(Gdiplus::Color(static_cast<BYTE>(dotAlpha / 4), 239, 68, 68));
+        g.FillEllipse(&halo, cx - haloR, cy - haloR, haloR * 2.0f, haloR * 2.0f);
+
+        // Subtle dark contrast ring so the red dot stays legible over bright skies or UI
+        float ringR = static_cast<float>(Scale(6));
+        Gdiplus::SolidBrush ring(Gdiplus::Color(static_cast<BYTE>(dotAlpha / 2), 0, 0, 0));
+        g.FillEllipse(&ring, cx - ringR, cy - ringR, ringR * 2.0f, ringR * 2.0f);
+
+        // Core pulsing crimson dot (~10px)
+        float coreR = static_cast<float>(Scale(5));
         Gdiplus::SolidBrush dot(Gdiplus::Color(dotAlpha, 239, 68, 68));
-        g.FillEllipse(&dot, dotX, dotY, dotSz, dotSz);
-
-        // Elapsed timer text: REC 00:12
-        ULONGLONG elapsedSec = (GetTickCount64() - m_recStartMs) / 1000ULL;
-        unsigned long long mm = elapsedSec / 60ULL;
-        unsigned long long ss = elapsedSec % 60ULL;
-        wchar_t label[32]{};
-        swprintf_s(label, L"REC %02llu:%02llu", mm, ss);
-
-        Gdiplus::Font font(L"Segoe UI Semibold", static_cast<float>(Scale(13)), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::SolidBrush textBrush(Gdiplus::Color(245, 248, 250, 252));
-        Gdiplus::RectF rect(static_cast<float>(Scale(30)), 0.0f, static_cast<float>(w - Scale(38)), static_cast<float>(h));
-        Gdiplus::StringFormat fmt;
-        fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        fmt.SetAlignment(Gdiplus::StringAlignmentNear);
-        g.DrawString(label, -1, &font, rect, &fmt, &textBrush);
+        g.FillEllipse(&dot, cx - coreR, cy - coreR, coreR * 2.0f, coreR * 2.0f);
     }
 
-    PushLayeredBitmap(m_badgeWnd, memDc, hBmp, xPos, yPos, w, h, 255);
+    PushLayeredBitmap(m_badgeWnd, memDc, xPos, yPos, s, s, 255);
 
     SelectObject(memDc, old);
     DeleteObject(hBmp);
@@ -255,11 +242,11 @@ void OverlayHud::RenderBadge() {
 void OverlayHud::RenderToast(BYTE alpha) {
     if (!m_toastWnd) return;
 
-    int w = Scale(310);
-    int h = Scale(54);
+    int w = Scale(296);
+    int h = Scale(48);
     int sw = GetSystemMetrics(SM_CXSCREEN);
-    int xPos = sw - w - Scale(24);
-    int yPos = m_recording ? Scale(68) : Scale(24);
+    int xPos = sw - w - Scale(18);
+    int yPos = m_recording ? Scale(44) : Scale(18);
 
     HDC screenDc = GetDC(nullptr);
     HDC memDc = CreateCompatibleDC(screenDc);
@@ -280,45 +267,43 @@ void OverlayHud::RenderToast(BYTE alpha) {
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
         g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-        // Translucent dark rounded card (#D4121418) + subtle 1px border (#38FFFFFF)
         Gdiplus::GraphicsPath path;
-        AddRoundedRect(path, 0.5f, 0.5f, static_cast<float>(w - 1), static_cast<float>(h - 1), static_cast<float>(Scale(8)));
-        Gdiplus::SolidBrush bg(Gdiplus::Color(212, 18, 20, 24));
+        AddRoundedRect(path, 0.5f, 0.5f, static_cast<float>(w - 1), static_cast<float>(h - 1), static_cast<float>(Scale(7)));
+        Gdiplus::SolidBrush bg(Gdiplus::Color(196, 16, 19, 24));
         g.FillPath(&bg, &path);
-        Gdiplus::Pen border(Gdiplus::Color(56, 255, 255, 255), 1.0f);
+        Gdiplus::Pen border(Gdiplus::Color(48, 255, 255, 255), 1.0f);
         g.DrawPath(&border, &path);
 
         // 3px colored left accent bar
-        Gdiplus::Color accentCol = AccentForToast(m_toastKind);
         Gdiplus::GraphicsPath accPath;
         float accW = static_cast<float>(Scale(3));
-        float accH = static_cast<float>(h - Scale(20));
-        AddRoundedRect(accPath, static_cast<float>(Scale(10)), static_cast<float>(Scale(10)), accW, accH, 1.5f);
-        Gdiplus::SolidBrush accBrush(accentCol);
+        float accH = static_cast<float>(h - Scale(18));
+        AddRoundedRect(accPath, static_cast<float>(Scale(9)), static_cast<float>(Scale(9)), accW, accH, 1.5f);
+        Gdiplus::SolidBrush accBrush(AccentForToast(m_toastKind));
         g.FillPath(&accBrush, &accPath);
 
-        Gdiplus::Font titleFont(L"Segoe UI Semibold", static_cast<float>(Scale(13)), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font titleFont(L"Segoe UI Semibold", static_cast<float>(Scale(12)), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
         Gdiplus::Font subFont(L"Segoe UI", static_cast<float>(Scale(11)), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
-        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(250, 248, 250, 252));
-        Gdiplus::SolidBrush subBrush(Gdiplus::Color(220, 170, 180, 195));
+        Gdiplus::SolidBrush titleBrush(Gdiplus::Color(245, 248, 250, 252));
+        Gdiplus::SolidBrush subBrush(Gdiplus::Color(210, 168, 178, 194));
 
         Gdiplus::StringFormat fmt;
         fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
         fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
         fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
-        float textX = static_cast<float>(Scale(22));
-        float textW = static_cast<float>(w - Scale(34));
+        float textX = static_cast<float>(Scale(20));
+        float textW = static_cast<float>(w - Scale(30));
 
-        Gdiplus::RectF rTitle(textX, static_cast<float>(Scale(7)), textW, static_cast<float>(Scale(21)));
-        Gdiplus::RectF rSub(textX, static_cast<float>(Scale(27)), textW, static_cast<float>(Scale(19)));
+        Gdiplus::RectF rTitle(textX, static_cast<float>(Scale(6)), textW, static_cast<float>(Scale(19)));
+        Gdiplus::RectF rSub(textX, static_cast<float>(Scale(24)), textW, static_cast<float>(Scale(17)));
 
         g.DrawString(m_toastTitle.c_str(), -1, &titleFont, rTitle, &fmt, &titleBrush);
         g.DrawString(m_toastSub.c_str(), -1, &subFont, rSub, &fmt, &subBrush);
     }
 
-    PushLayeredBitmap(m_toastWnd, memDc, hBmp, xPos, yPos, w, h, alpha);
+    PushLayeredBitmap(m_toastWnd, memDc, xPos, yPos, w, h, alpha);
 
     SelectObject(memDc, old);
     DeleteObject(hBmp);
@@ -328,7 +313,6 @@ void OverlayHud::RenderToast(BYTE alpha) {
 
 LRESULT CALLBACK OverlayHud::BadgeWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_TIMER && wp == kTimerBadge && g_hud) {
-        g_hud->m_pulseOn = !g_hud->m_pulseOn;
         g_hud->RenderBadge();
         return 0;
     }
@@ -352,4 +336,4 @@ LRESULT CALLBACK OverlayHud::ToastWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-} // namespace nvsnap
+} // namespace zframe

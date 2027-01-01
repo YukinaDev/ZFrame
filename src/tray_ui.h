@@ -1,12 +1,13 @@
 #pragma once
 #include "config.h"
+#include "gpu_selector.h"
 #include "recorder.h"
 #include "overlay_hud.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <vector>
 
-namespace nvsnap {
+namespace zframe {
 
 class TrayApp {
 public:
@@ -23,29 +24,29 @@ private:
     void RegisterHotkeys();
     void UnregisterHotkeys();
     void UpdateTrayIcon();
-    void ShowBalloon(const wchar_t* title, const wchar_t* text, DWORD iconFlag = NIIF_INFO);
     void ShowContextMenu();
     void ShowSettingsWindow();
     void UpdateResolutionControls();
     void SaveSettingsFromUI();
+    void ToggleAutoStart();
     void DoScreenshot();
     void DoToggleRecord();
     void OpenOutputFolder();
 
-    HICON CreateAppIcon(bool recording);
-
-    HINSTANCE m_hInst     = nullptr;
-    HWND      m_hwnd      = nullptr;
-    HWND      m_settings  = nullptr;
-    HICON     m_iconIdle  = nullptr;
-    HICON     m_iconRec   = nullptr;
-    HFONT     m_uiFont    = nullptr;
+    HINSTANCE m_hInst      = nullptr;
+    HWND      m_hwnd       = nullptr;
+    HWND      m_settings   = nullptr;
+    HICON     m_iconIdle   = nullptr;
+    HICON     m_iconRec    = nullptr;
+    HICON     m_iconBig    = nullptr;
+    HFONT     m_uiFont     = nullptr;
     NOTIFYICONDATAW m_nid{};
 
-    AppConfig m_cfg;
-    Recorder  m_recorder;
+    AppConfig  m_cfg;
+    Recorder   m_recorder;
     OverlayHud m_hud;
     std::vector<AudioDeviceInfo> m_mics;
+    std::vector<GpuAdapterInfo>  m_gpus;
 };
 
-} // namespace nvsnap
+} // namespace zframe

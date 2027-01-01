@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace nvsnap {
+namespace zframe {
 
 class NvencEncoder {
 public:
@@ -57,4 +57,4 @@ private:
     uint32_t   m_frameIdx = 0;
 };
 
-} // namespace nvsnap
+} // namespace zframe

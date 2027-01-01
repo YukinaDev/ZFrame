@@ -3,7 +3,13 @@
 #include <cstdint>
 #include <windows.h>
 
-namespace nvsnap {
+namespace zframe {
+
+enum class EncoderBackend : int {
+    Auto           = 0,
+    NvencDirect    = 1,
+    UniversalGpuMF = 2
+};
 
 enum class VideoCodec : int {
     HEVC = 0,
@@ -39,6 +45,8 @@ enum class ResolutionMode : int {
 struct AppConfig {
     std::wstring outputDir;
 
+    EncoderBackend encoderBackend = EncoderBackend::Auto;
+    std::wstring   gpuAdapterId;          // empty = Auto (recommended)
     VideoCodec     codec          = VideoCodec::HEVC;
     int            fps            = 120;        // 30, 60, 120
     ResolutionMode resolutionMode = ResolutionMode::Native;
@@ -79,4 +87,4 @@ struct AppConfig {
     static bool GetStartupRegistry();
 };
 
-} // namespace nvsnap
+} // namespace zframe

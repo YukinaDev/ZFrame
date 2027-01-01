@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-namespace nvsnap {
+namespace zframe {
 
 enum class ToastKind : int {
     Success = 0,
@@ -21,7 +21,7 @@ public:
     void Shutdown();
 
     void SetRecording(bool recording);
-    void ShowToast(ToastKind kind, const std::wstring& title, const std::wstring& subtitle, UINT durationMs = 2200);
+    void ShowToast(ToastKind kind, const std::wstring& title, const std::wstring& subtitle, UINT durationMs = 2000);
 
 private:
     static LRESULT CALLBACK BadgeWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -40,15 +40,14 @@ private:
 
     bool      m_recording  = false;
     ULONGLONG m_recStartMs = 0;
-    bool      m_pulseOn    = true;
 
     ToastKind    m_toastKind  = ToastKind::Success;
     std::wstring m_toastTitle;
     std::wstring m_toastSub;
     ULONGLONG    m_toastStartMs = 0;
-    UINT         m_toastDurMs   = 2200;
+    UINT         m_toastDurMs   = 2000;
     bool         m_toastVisible = false;
     UINT         m_dpi          = 96;
 };
 
-} // namespace nvsnap
+} // namespace zframe

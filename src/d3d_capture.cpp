@@ -4,7 +4,7 @@
 
 using Microsoft::WRL::ComPtr;
 
-namespace nvsnap {
+namespace zframe {
 
 D3DCapture::~D3DCapture() {
     Shutdown();
@@ -28,6 +28,8 @@ void D3DCapture::Shutdown() {
     m_height = 0;
     m_outWidth = 0;
     m_outHeight = 0;
+    m_vendorId = 0;
+    m_adapterLuid = LUID{};
 }
 
 bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const AppConfig* cfg) {
@@ -37,7 +39,7 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
     ComPtr<IDXGIFactory1> factory;
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
     if (FAILED(hr)) {
-        errMsg = L"CreateDXGIFactory1 thất bại.";
+        errMsg = L"CreateDXGIFactory1 failed.";
         return false;
     }
 
@@ -78,20 +80,22 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
     }
 
     if (!foundAdapter || !foundOutput) {
-        errMsg = L"Không tìm thấy màn hình chính để ghi hình DXGI.";
+        errMsg = L"Primary display output not found.";
         return false;
     }
 
     m_adapter = foundAdapter;
     hr = foundOutput.As(&m_output1);
     if (FAILED(hr)) {
-        errMsg = L"Màn hình không hỗ trợ IDXGIOutput1.";
+        errMsg = L"Primary display does not support IDXGIOutput1.";
         return false;
     }
 
     DXGI_ADAPTER_DESC1 desc{};
     m_adapter->GetDesc1(&desc);
     m_adapterName = desc.Description;
+    m_vendorId = desc.VendorId;
+    m_adapterLuid = desc.AdapterLuid;
     m_desktopRect = foundOutDesc.DesktopCoordinates;
     m_width = static_cast<UINT>(m_desktopRect.right - m_desktopRect.left);
     m_height = static_cast<UINT>(m_desktopRect.bottom - m_desktopRect.top);
@@ -131,7 +135,7 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
     }
     if (FAILED(hr)) {
         std::wstringstream ss;
-        ss << L"D3D11CreateDevice thất bại (0x" << std::hex << hr << L").";
+        ss << L"D3D11CreateDevice failed (0x" << std::hex << hr << L").";
         errMsg = ss.str();
         return false;
     }
@@ -153,7 +157,7 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     hr = m_device->CreateTexture2D(&td, nullptr, &m_lastBgraTex);
     if (FAILED(hr)) {
-        errMsg = L"Không thể tạo texture BGRA trên GPU.";
+        errMsg = L"Failed to create GPU BGRA capture texture.";
         return false;
     }
 
@@ -175,7 +179,7 @@ bool D3DCapture::InitDuplication(std::wstring& errMsg) {
     HRESULT hr = m_output1->DuplicateOutput(m_device.Get(), &m_dupl);
     if (FAILED(hr)) {
         std::wstringstream ss;
-        ss << L"DuplicateOutput thất bại (0x" << std::hex << hr << L").";
+        ss << L"DuplicateOutput failed (0x" << std::hex << hr << L").";
         errMsg = ss.str();
         return false;
     }
@@ -185,12 +189,12 @@ bool D3DCapture::InitDuplication(std::wstring& errMsg) {
 bool D3DCapture::InitVideoProcessor(std::wstring& errMsg) {
     HRESULT hr = m_device.As(&m_videoDevice);
     if (FAILED(hr)) {
-        errMsg = L"GPU không hỗ trợ ID3D11VideoDevice.";
+        errMsg = L"GPU does not support ID3D11VideoDevice.";
         return false;
     }
     hr = m_context.As(&m_videoContext);
     if (FAILED(hr)) {
-        errMsg = L"GPU không hỗ trợ ID3D11VideoContext.";
+        errMsg = L"GPU does not support ID3D11VideoContext.";
         return false;
     }
 
@@ -208,13 +212,13 @@ bool D3DCapture::InitVideoProcessor(std::wstring& errMsg) {
 
     hr = m_videoDevice->CreateVideoProcessorEnumerator(&cd, &m_vpEnum);
     if (FAILED(hr)) {
-        errMsg = L"CreateVideoProcessorEnumerator thất bại.";
+        errMsg = L"CreateVideoProcessorEnumerator failed.";
         return false;
     }
 
     hr = m_videoDevice->CreateVideoProcessor(m_vpEnum.Get(), 0, &m_vp);
     if (FAILED(hr)) {
-        errMsg = L"CreateVideoProcessor thất bại.";
+        errMsg = L"CreateVideoProcessor failed.";
         return false;
     }
 
@@ -256,7 +260,7 @@ bool D3DCapture::InitVideoProcessor(std::wstring& errMsg) {
         m_lastBgraTex.Get(), m_vpEnum.Get(), &ivd, &m_vpInputView
     );
     if (FAILED(hr)) {
-        errMsg = L"CreateVideoProcessorInputView thất bại.";
+        errMsg = L"CreateVideoProcessorInputView failed.";
         return false;
     }
     return true;
@@ -357,4 +361,4 @@ bool D3DCapture::CopyLastFrameToStaging(ComPtr<ID3D11Texture2D>& outStaging, UIN
     return true;
 }
 
-} // namespace nvsnap
+} // namespace zframe

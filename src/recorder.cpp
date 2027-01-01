@@ -1,15 +1,21 @@
 #include "recorder.h"
+#include "error_log.h"
+#include "gpu_selector.h"
+#include <d3d10.h>
 #include <mmsystem.h>
+#include <cstring>
 #include <cwchar>
 
-namespace nvsnap {
+using Microsoft::WRL::ComPtr;
+
+namespace zframe {
 
 namespace {
 std::wstring BuildVideoPath(const AppConfig& cfg) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
     wchar_t file[128]{};
-    swprintf_s(file, L"NVSnap_%04u%02u%02u_%02u%02u%02u.mp4",
+    swprintf_s(file, L"ZFrame_%04u%02u%02u_%02u%02u%02u.mp4",
         st.wYear, st.wMonth, st.wDay,
         st.wHour, st.wMinute, st.wSecond);
     return cfg.outputDir + L"\\" + file;
@@ -22,9 +28,185 @@ Recorder::~Recorder() {
     }
 }
 
+bool Recorder::InitMfNv12Pool(ID3D11Device* dev, UINT width, UINT height) {
+    ReleaseMfNv12Pool();
+    if (!dev) return false;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width;
+    td.Height = height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_NV12;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    for (int i = 0; i < NvencEncoder::kPoolSize; ++i) {
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &m_mfNv12Pool[i]))) {
+            ReleaseMfNv12Pool();
+            return false;
+        }
+    }
+    return true;
+}
+
+void Recorder::ReleaseMfNv12Pool() {
+    for (int i = 0; i < NvencEncoder::kPoolSize; ++i) {
+        m_mfNv12Pool[i].Reset();
+    }
+}
+
+bool Recorder::InitCrossGpuResources(LUID targetLuid, UINT width, UINT height, std::wstring& errMsg) {
+    ReleaseCrossGpuResources();
+
+    ComPtr<IDXGIAdapter1> targetAdapter;
+    if (!CreateAdapterByLuid(targetLuid, targetAdapter)) {
+        errMsg = L"Selected encode GPU adapter could not be opened.";
+        return false;
+    }
+
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    D3D_FEATURE_LEVEL created{};
+
+    HRESULT hr = D3D11CreateDevice(
+        targetAdapter.Get(),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        flags,
+        levels,
+        ARRAYSIZE(levels),
+        D3D11_SDK_VERSION,
+        &m_encodeDevice,
+        &created,
+        &m_encodeContext
+    );
+    if (FAILED(hr)) {
+        flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        hr = D3D11CreateDevice(
+            targetAdapter.Get(),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            nullptr,
+            flags,
+            levels,
+            ARRAYSIZE(levels),
+            D3D11_SDK_VERSION,
+            &m_encodeDevice,
+            &created,
+            &m_encodeContext
+        );
+    }
+    if (FAILED(hr)) {
+        errMsg = L"Failed to create D3D11 device on selected encode GPU.";
+        return false;
+    }
+
+    ComPtr<ID3D10Multithread> mt;
+    if (SUCCEEDED(m_encodeDevice.As(&mt))) {
+        mt->SetMultithreadProtected(TRUE);
+    }
+
+    D3D11_TEXTURE2D_DESC gpuTd{};
+    gpuTd.Width = width;
+    gpuTd.Height = height;
+    gpuTd.MipLevels = 1;
+    gpuTd.ArraySize = 1;
+    gpuTd.Format = DXGI_FORMAT_NV12;
+    gpuTd.SampleDesc.Count = 1;
+    gpuTd.Usage = D3D11_USAGE_DEFAULT;
+    gpuTd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    if (FAILED(m_capture.GetDevice()->CreateTexture2D(&gpuTd, nullptr, &m_capNv12Gpu))) {
+        errMsg = L"Failed to allocate cross-GPU NV12 conversion surface.";
+        ReleaseCrossGpuResources();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC capStage = gpuTd;
+    capStage.Usage = D3D11_USAGE_STAGING;
+    capStage.BindFlags = 0;
+    capStage.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(m_capture.GetDevice()->CreateTexture2D(&capStage, nullptr, &m_capNv12Staging))) {
+        errMsg = L"Failed to allocate capture NV12 staging texture.";
+        ReleaseCrossGpuResources();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC encStage = gpuTd;
+    encStage.Usage = D3D11_USAGE_STAGING;
+    encStage.BindFlags = 0;
+    encStage.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(m_encodeDevice->CreateTexture2D(&encStage, nullptr, &m_encNv12Staging))) {
+        errMsg = L"Failed to allocate encode NV12 staging texture.";
+        ReleaseCrossGpuResources();
+        return false;
+    }
+
+    m_crossGpu = true;
+    return true;
+}
+
+void Recorder::ReleaseCrossGpuResources() {
+    m_encNv12Staging.Reset();
+    m_capNv12Staging.Reset();
+    m_capNv12Gpu.Reset();
+    m_encodeContext.Reset();
+    m_encodeDevice.Reset();
+    m_crossGpu = false;
+}
+
+bool Recorder::PrepareNv12ForEncode(ID3D11Texture2D* targetNv12Tex) {
+    if (!targetNv12Tex) return false;
+    if (!m_crossGpu) {
+        return m_capture.ConvertBgraToNv12(targetNv12Tex);
+    }
+
+    if (!m_capNv12Gpu || !m_capNv12Staging || !m_encNv12Staging || !m_encodeContext) {
+        return false;
+    }
+    if (!m_capture.ConvertBgraToNv12(m_capNv12Gpu.Get())) {
+        return false;
+    }
+
+    ID3D11DeviceContext* capCtx = m_capture.GetContext();
+    capCtx->CopyResource(m_capNv12Staging.Get(), m_capNv12Gpu.Get());
+
+    D3D11_MAPPED_SUBRESOURCE srcMap{};
+    if (FAILED(capCtx->Map(m_capNv12Staging.Get(), 0, D3D11_MAP_READ, 0, &srcMap))) {
+        return false;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE dstMap{};
+    if (FAILED(m_encodeContext->Map(m_encNv12Staging.Get(), 0, D3D11_MAP_WRITE, 0, &dstMap))) {
+        capCtx->Unmap(m_capNv12Staging.Get(), 0);
+        return false;
+    }
+
+    const UINT w = m_capture.GetOutputWidth();
+    const UINT h = m_capture.GetOutputHeight();
+    const UINT totalRows = h + (h / 2);
+    const auto* srcBytes = static_cast<const uint8_t*>(srcMap.pData);
+    auto* dstBytes = static_cast<uint8_t*>(dstMap.pData);
+
+    for (UINT row = 0; row < totalRows; ++row) {
+        std::memcpy(
+            dstBytes + static_cast<size_t>(row) * dstMap.RowPitch,
+            srcBytes + static_cast<size_t>(row) * srcMap.RowPitch,
+            w
+        );
+    }
+
+    m_encodeContext->Unmap(m_encNv12Staging.Get(), 0);
+    capCtx->Unmap(m_capNv12Staging.Get(), 0);
+
+    m_encodeContext->CopyResource(targetNv12Tex, m_encNv12Staging.Get());
+    return true;
+}
+
 bool Recorder::Start(const AppConfig& cfg, std::wstring& errMsg, const std::wstring& customPath) {
     if (m_recording.load()) {
-        errMsg = L"Đang quay video rồi.";
+        errMsg = L"Recording is already in progress.";
         return false;
     }
 
@@ -52,25 +234,112 @@ bool Recorder::Start(const AppConfig& cfg, std::wstring& errMsg, const std::wstr
 
     UINT outW = m_capture.GetOutputWidth();
     UINT outH = m_capture.GetOutputHeight();
+    bool hasAudio = m_cfg.captureSystemAudio || m_cfg.captureMic;
 
-    if (!m_encoder.Initialize(m_capture.GetDevice(), outW, outH, m_cfg, errMsg)) {
-        m_capture.Shutdown();
-        return false;
+    m_useNvencDirect = false;
+    m_activeCodec = m_cfg.codec;
+    m_activeEncoderName.clear();
+    m_crossGpu = false;
+
+    // Resolve target encode GPU using improved Auto priority or user's manual choice.
+    auto gpus = EnumerateGpuAdapters();
+    GpuAdapterInfo targetGpu = ResolveEncodeGpu(m_cfg.gpuAdapterId, gpus);
+
+    bool needCrossGpu = !targetGpu.name.empty() && !SameLuid(targetGpu.luid, m_capture.GetAdapterLuid());
+    if (needCrossGpu) {
+        std::wstring xgErr;
+        if (!InitCrossGpuResources(targetGpu.luid, outW, outH, xgErr)) {
+            if (m_cfg.gpuAdapterId.empty()) {
+                // In Auto mode, gracefully fall back to the primary capture GPU.
+                ReleaseCrossGpuResources();
+                needCrossGpu = false;
+            } else {
+                errMsg = xgErr;
+                m_capture.Shutdown();
+                return false;
+            }
+        }
     }
 
-    bool hasAudio = m_cfg.captureSystemAudio || m_cfg.captureMic;
-    if (!m_writer.Initialize(
-            m_currentFile,
-            m_cfg.codec,
-            outW,
-            outH,
-            m_cfg.fps,
-            m_encoder.GetSequenceHeader(),
-            hasAudio,
-            AudioMixer::kSampleRate,
-            AudioMixer::kChannels,
-            errMsg)) {
-        m_encoder.Shutdown();
+    ID3D11Device* encDev = m_crossGpu ? m_encodeDevice.Get() : m_capture.GetDevice();
+    UINT encVendorId = m_crossGpu ? targetGpu.vendorId : m_capture.GetVendorId();
+    m_encodeAdapterName = m_crossGpu ? targetGpu.name : m_capture.GetAdapterName();
+
+    bool tryNvenc = (encVendorId == 0x10DEu) && (m_cfg.encoderBackend != EncoderBackend::UniversalGpuMF);
+
+    bool initialized = false;
+    if (tryNvenc) {
+        std::wstring nvErr;
+        if (m_encoder.Initialize(encDev, outW, outH, m_cfg, nvErr)) {
+            if (m_writer.Initialize(
+                    m_currentFile,
+                    m_cfg.codec,
+                    outW,
+                    outH,
+                    m_cfg.fps,
+                    m_encoder.GetSequenceHeader(),
+                    hasAudio,
+                    AudioMixer::kSampleRate,
+                    AudioMixer::kChannels,
+                    nvErr)) {
+                m_useNvencDirect = true;
+                m_activeCodec = m_cfg.codec;
+                m_activeEncoderName = L"NVENC Direct";
+                initialized = true;
+            } else {
+                m_encoder.Shutdown();
+                errMsg = nvErr;
+            }
+        } else {
+            errMsg = nvErr;
+        }
+    }
+
+    // Universal GPU fallback / explicit MF Hardware Encode (Intel QuickSync, AMD AMF, or NVIDIA MF).
+    if (!initialized && (m_cfg.encoderBackend != EncoderBackend::NvencDirect || encVendorId != 0x10DEu)) {
+        if (!InitMfNv12Pool(encDev, outW, outH)) {
+            errMsg = L"Failed to allocate GPU NV12 texture pool.";
+            ReleaseCrossGpuResources();
+            m_capture.Shutdown();
+            return false;
+        }
+
+        // Try requested codec, then gracefully fall back HEVC -> H.264 for older iGPUs.
+        VideoCodec candidates[3]{};
+        int nCand = 0;
+        candidates[nCand++] = m_cfg.codec;
+        if (m_cfg.codec != VideoCodec::HEVC) candidates[nCand++] = VideoCodec::HEVC;
+        if (m_cfg.codec != VideoCodec::H264) candidates[nCand++] = VideoCodec::H264;
+
+        std::wstring mfErr;
+        for (int i = 0; i < nCand; ++i) {
+            if (m_writer.InitializeHardwareEncode(
+                    m_currentFile,
+                    encDev,
+                    candidates[i],
+                    outW,
+                    outH,
+                    m_cfg.fps,
+                    m_cfg,
+                    hasAudio,
+                    AudioMixer::kSampleRate,
+                    AudioMixer::kChannels,
+                    mfErr)) {
+                m_useNvencDirect = false;
+                m_activeCodec = candidates[i];
+                m_activeEncoderName = VendorShortName(encVendorId) + L" MF HW";
+                initialized = true;
+                break;
+            }
+        }
+        if (!initialized) {
+            errMsg = mfErr;
+            ReleaseMfNv12Pool();
+        }
+    }
+
+    if (!initialized) {
+        ReleaseCrossGpuResources();
         m_capture.Shutdown();
         return false;
     }
@@ -88,20 +357,22 @@ bool Recorder::Start(const AppConfig& cfg, std::wstring& errMsg, const std::wstr
 
     if (hasAudio) {
         std::wstring audErr;
-        m_audio.Start(
-            m_cfg.captureSystemAudio,
-            m_cfg.captureMic,
-            m_cfg.micDeviceId,
-            m_cfg.micVolumePct,
-            m_startQpc,
-            m_qpcFreq,
-            [this](const int16_t* pcm, size_t frames, int64_t pts100ns) {
-                if (m_writer.WriteAudioSample(pcm, frames, pts100ns, AudioMixer::kSampleRate, AudioMixer::kChannels)) {
-                    m_audioChunks.fetch_add(1);
-                }
-            },
-            audErr
-        );
+        if (!m_audio.Start(
+                m_cfg.captureSystemAudio,
+                m_cfg.captureMic,
+                m_cfg.micDeviceId,
+                m_cfg.micVolumePct,
+                m_startQpc,
+                m_qpcFreq,
+                [this](const int16_t* pcm, size_t frames, int64_t pts100ns) {
+                    if (m_writer.WriteAudioSample(pcm, frames, pts100ns, AudioMixer::kSampleRate, AudioMixer::kChannels)) {
+                        m_audioChunks.fetch_add(1);
+                    }
+                },
+                audErr
+            )) {
+            LogError(L"Audio", audErr.empty() ? L"Audio capture failed to start." : audErr, L"file=" + m_currentFile);
+        }
     }
 
     m_recording.store(true);
@@ -114,8 +385,14 @@ RecordStats Recorder::Stop() {
     stats.filePath = m_currentFile;
     stats.width = m_capture.GetOutputWidth();
     stats.height = m_capture.GetOutputHeight();
-    stats.adapterName = m_capture.GetAdapterName();
+    stats.captureAdapterName = m_capture.GetAdapterName();
+    stats.encodeAdapterName = m_encodeAdapterName;
+    stats.adapterName = m_encodeAdapterName;
+    stats.crossGpuTransfer = m_crossGpu;
     stats.fragmentedMp4 = m_writer.IsFragmented();
+    stats.actualCodec = m_activeCodec;
+    stats.encoderName = m_activeEncoderName;
+    stats.mftName = m_writer.GetActiveMftName();
 
     if (!m_recording.load()) return stats;
 
@@ -124,8 +401,13 @@ RecordStats Recorder::Stop() {
         m_worker.join();
     }
     m_audio.Stop();
-    m_encoder.Flush();
-    m_writer.Finalize();
+    if (m_useNvencDirect) {
+        m_encoder.Flush();
+    }
+    if (!m_writer.Finalize()) {
+        LogError(L"Mp4Writer", L"Finalize failed.", m_currentFile);
+    }
+    stats.workerError = m_workerError;
 
     LARGE_INTEGER end{};
     QueryPerformanceCounter(&end);
@@ -137,6 +419,8 @@ RecordStats Recorder::Stop() {
     }
 
     m_encoder.Shutdown();
+    ReleaseMfNv12Pool();
+    ReleaseCrossGpuResources();
     m_capture.Shutdown();
     m_recording.store(false);
     return stats;
@@ -162,31 +446,60 @@ void Recorder::WorkerThread() {
     int slot = 0;
     int64_t nextQpc = m_startQpc;
     std::vector<uint8_t> packet;
+    int loggedErrors = 0;
+    constexpr int kMaxWorkerLogsPerSession = 3;
+
+    auto recordWorkerErr = [&](const std::wstring& msg) {
+        if (m_workerError.empty()) m_workerError = msg;
+        if (loggedErrors < kMaxWorkerLogsPerSession) {
+            ++loggedErrors;
+            std::wstring ctx = L"encoder=" + m_activeEncoderName + L" adapter=" + m_encodeAdapterName;
+            LogError(L"Recorder", msg, ctx);
+        }
+    };
 
     while (!m_stopFlag.load()) {
         // Non-blocking acquire: grab latest updated desktop frame if ready, else reuse last frame.
         bool timeout = false, fatal = false;
         m_capture.AcquireFrame(0, &timeout, &fatal);
+        if (fatal) {
+            recordWorkerErr(L"Fatal DXGI AcquireFrame error.");
+        }
 
         if (m_capture.HasValidFrame()) {
-            ID3D11Texture2D* nv12 = m_encoder.GetSlotTexture(slot);
-            if (m_capture.ConvertBgraToNv12(nv12)) {
-                LARGE_INTEGER now{};
-                QueryPerformanceCounter(&now);
-                int64_t pts100ns = ((now.QuadPart - m_startQpc) * 10000000LL) / m_qpcFreq;
-                if (pts100ns < 0) pts100ns = 0;
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            int64_t pts100ns = ((now.QuadPart - m_startQpc) * 10000000LL) / m_qpcFreq;
+            if (pts100ns < 0) pts100ns = 0;
 
-                bool isKey = false;
-                std::wstring err;
-                if (m_encoder.EncodeSlot(slot, pts100ns, packet, isKey, err)) {
-                    if (!packet.empty()) {
-                        m_writer.WriteVideoSample(packet.data(), packet.size(), pts100ns, framePeriod100ns, isKey);
-                        m_framesEncoded.fetch_add(1);
+            if (m_useNvencDirect) {
+                ID3D11Texture2D* nv12 = m_encoder.GetSlotTexture(slot);
+                if (PrepareNv12ForEncode(nv12)) {
+                    bool isKey = false;
+                    std::wstring err;
+                    if (m_encoder.EncodeSlot(slot, pts100ns, packet, isKey, err)) {
+                        if (!packet.empty()) {
+                            if (m_writer.WriteVideoSample(packet.data(), packet.size(), pts100ns, framePeriod100ns, isKey)) {
+                                m_framesEncoded.fetch_add(1);
+                            } else {
+                                recordWorkerErr(L"WriteVideoSample failed.");
+                            }
+                        }
+                    } else {
+                        recordWorkerErr(err.empty() ? L"NVENC EncodeSlot failed." : err);
                     }
-                } else {
-                    m_workerError = err;
+                    slot = (slot + 1) % NvencEncoder::kPoolSize;
                 }
-                slot = (slot + 1) % NvencEncoder::kPoolSize;
+            } else {
+                ID3D11Texture2D* nv12 = m_mfNv12Pool[slot].Get();
+                if (nv12 && PrepareNv12ForEncode(nv12)) {
+                    if (m_writer.WriteVideoTexture(nv12, pts100ns, framePeriod100ns)) {
+                        m_framesEncoded.fetch_add(1);
+                    } else {
+                        recordWorkerErr(L"WriteVideoTexture failed.");
+                    }
+                    slot = (slot + 1) % NvencEncoder::kPoolSize;
+                }
             }
         }
 
@@ -214,4 +527,4 @@ void Recorder::WorkerThread() {
     timeEndPeriod(1);
 }
 
-} // namespace nvsnap
+} // namespace zframe
