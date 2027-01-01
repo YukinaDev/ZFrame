@@ -215,7 +215,7 @@ std::vector<AudioDeviceInfo> AudioMixer::EnumerateMicDevices() {
         }
     }
 
-    if (SUCCEEDED(coHr)) CoUninitialize();
+    if (coHr == S_OK || coHr == S_FALSE) CoUninitialize();
     return list;
 }
 
@@ -306,7 +306,7 @@ void AudioMixer::ThreadMain() {
     sysStream.Close();
     micStream.Close();
     if (hTask) AvRevertMmThreadCharacteristics(hTask);
-    if (SUCCEEDED(coHr)) CoUninitialize();
+    if (coHr == S_OK || coHr == S_FALSE) CoUninitialize();
 }
 
 } // namespace zframe

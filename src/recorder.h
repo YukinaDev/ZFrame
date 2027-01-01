@@ -6,8 +6,10 @@
 #include "mp4_writer.h"
 #include "screenshot.h"
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace zframe {
 
@@ -27,7 +29,9 @@ struct RecordStats {
     std::wstring captureAdapterName;
     std::wstring encodeAdapterName;
     std::wstring adapterName;
+    std::wstring subfolder;
     std::wstring workerError;
+    std::vector<double> bookmarks;
 };
 
 class Recorder {
@@ -39,7 +43,9 @@ public:
     RecordStats Stop();
 
     bool IsRecording() const { return m_recording.load(); }
+    bool AddBookmark(double& outSec, size_t& outCount);
     std::wstring GetCurrentFile() const { return m_currentFile; }
+    std::wstring GetActiveSubfolder() const { return m_activeSubfolder; }
     std::wstring GetActiveEncoderName() const { return m_activeEncoderName; }
     VideoCodec   GetActiveCodec() const { return m_activeCodec; }
 
@@ -71,12 +77,15 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D>     m_mfNv12Pool[NvencEncoder::kPoolSize];
     VideoCodec   m_activeCodec = VideoCodec::HEVC;
     std::wstring m_activeEncoderName;
+    std::wstring m_activeSubfolder;
 
     std::atomic<bool>     m_recording{ false };
     std::atomic<bool>     m_stopFlag{ false };
     std::atomic<uint64_t> m_framesEncoded{ 0 };
     std::atomic<uint64_t> m_audioChunks{ 0 };
     std::thread           m_worker;
+    std::mutex            m_bookmarkMutex;
+    std::vector<double>   m_bookmarks;
 
     int64_t      m_startQpc = 0;
     int64_t      m_qpcFreq  = 1;

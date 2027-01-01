@@ -139,7 +139,7 @@ void OverlayHud::PositionToast() {
     int w = Scale(296);
     int h = Scale(48);
     int x = sw - w - Scale(18);
-    int y = m_recording ? Scale(44) : Scale(18);
+    int y = Scale(44);
     SetWindowPos(m_toastWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 }
 
@@ -246,7 +246,7 @@ void OverlayHud::RenderToast(BYTE alpha) {
     int h = Scale(48);
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int xPos = sw - w - Scale(18);
-    int yPos = m_recording ? Scale(44) : Scale(18);
+    int yPos = Scale(44);
 
     HDC screenDc = GetDC(nullptr);
     HDC memDc = CreateCompatibleDC(screenDc);

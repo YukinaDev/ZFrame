@@ -17,10 +17,18 @@ It runs silently in the system tray as a single standalone executable with no ru
 - **High Frame Rate Capture**: Supports `30`, `60`, and `120` FPS with high-resolution waitable timers and `CQP` or `VBR` rate control (`P2`, `P4`, `P5` presets).
 - **Crash-Resilient Output**: Uses fragmented MP4 (`fMP4`) where supported by Windows Media Foundation so recordings remain readable after unexpected termination.
 - **Dual WASAPI Audio Mixing**: Captures system/game audio (WASAPI Loopback) and optional microphone input simultaneously, resampled to 48 kHz stereo with soft limiting and encoded to 256 kbps AAC.
-- **Lossless Screenshots**: Captures native display resolution to PNG (lossless) or JPEG (95%), optionally copying to the clipboard. Safe to trigger while recording without opening a second DXGI duplication session.
+- **Lossless Screenshots & Region Snipping**: Captures native display resolution to PNG (lossless) or JPEG (95%), optionally copying to the clipboard. Also includes an interactive region capture overlay with quick annotation tools (`Pen`, `Marker`, `Box`, `Arrow`, `Blur/Mosaic`, 5 color swatches, `Undo`, `Copy`, `Save`). Safe to trigger while recording.
+- **Full Screen or Window / Process Recording**: Record either the primary display (`DXGI Desktop Duplication`) or a specific open window/process (`Windows Graphics Capture`), selectable from Settings or the tray `Record Target` submenu.
+- **Press-to-Bind Custom Hotkeys (Keyboard & Mouse)**: Click any hotkey button in Settings to bind single keys, modifier combos (`Ctrl`/`Alt`/`Shift`/`Win` + key), or mouse buttons (`Mouse Mid`, `Mouse 4`, `Mouse 5`, standalone or with modifiers via zero-overhead Raw Input) for Full Screenshot, Region Screenshot, Record, and Bookmark (`Backspace` clears, `Esc` cancels).
+- **Rate Control Field Locking**: Automatically disables `Mbps` in `CQP` mode and disables `CQP` in `VBR` mode to avoid confusion.
+- **Path Normalization & Write Validation**: Normalizes forward slashes, repeated backslashes, quotes, and drive roots (`C:\`), and checks folder write permissions before saving or recording (warning clearly when Windows blocks writes to protected locations such as `C:\` root).
+- **Low Idle Memory Usage**: Shuts down Media Foundation after recording finalizes, clears D3D11 contexts, releases transient UI lists, and trims the process working set when idle.
 - **Minimal Visual Indicators**: Displays a subtle click-through pulsing red dot in the top-right corner while recording and brief auto-fading toast notifications showing the active encoder. Both are excluded from screenshots and recordings via `WDA_EXCLUDEFROMCAPTURE`. No audio alerts and no DLL injection.
 - **Start with Windows (System Tray)**: Toggle directly from the tray context menu or Settings dialog. Launches silently into the system tray using the `--tray` flag (and automatically clears legacy `NVSnap` startup entries).
-- **Minimal Disk Activity**: Configuration is written only when you explicitly click Save in Settings. No gallery database, thumbnail cache, or telemetry log is created. When running error-free, no log file is written at all.
+- **Built-in Clip Trimmer & Recording Bookmarks**: Review recordings and export multiple lossless MP4 clips (stream copy, no re-encoding) from a single session via `Trim Last Recording...` or `Open Clip Trimmer...` in the tray menu. Includes audio preview, timeline scrubbing, draggable `In`/`Out` handles, yellow bookmark markers, `Open Folder`, `Open File...`, and confirmed `Delete Original` (closes the trimmer automatically after deletion). The Bookmark hotkey (default `Alt + F8`) is registered only while recording and stored purely in RAM.
+- **Live Output Size Estimate**: Displays estimated MB/min and GB/hr in Settings as you adjust codec, FPS, resolution, rate control (`VBR`/`CQP`), and audio.
+- **Automatic App / Game Subfolder Sorting**: Optionally organizes screenshots and recordings into `<OutputDir>\<AppOrGameName>\` (or `<OutputDir>\Desktop\` for the desktop/shell), using PE version metadata and window titles for generic engine executables (such as `*-Win64-Shipping.exe`) without game hooking or external databases.
+- **Minimal Disk Activity**: Configuration is written only when you explicitly click Save in Settings (where folder write permissions are checked once). Active screenshots and recordings write directly to their single output file with no `.tmp` probe files, no gallery database, thumbnail cache, or telemetry log. When running error-free, no log file is written at all.
 - **Error-Only Logging**: Failures (startup, screenshot, recording start, audio init, encoder/writer errors, or finalization errors) append a timestamped UTF-8 entry to `zframe_error.log` alongside `ZFrame.exe`. Worker errors are capped at 3 entries per session to prevent repeated writes, and the file automatically rotates to `zframe_error.log.old` at 256 KB.
 
 ## Architecture
@@ -64,10 +72,12 @@ ID3D11Texture2D (BGRA, VRAM)
 
 | Action | Default Shortcut |
 | :--- | :--- |
-| Capture screenshot (native resolution) | `Alt + F1` |
+| Capture full screenshot (native resolution) | `Alt + F1` |
+| Capture region with annotation toolbar | `Alt + F2` |
 | Start / Stop video recording | `Alt + F9` |
+| Add highlight bookmark (active only while recording) | `Alt + F8` |
 
-Alternative hotkeys can be selected in the Settings window (`Alt + F2`, `PrtSc`, `Ctrl + Shift + S` for screenshots; `Alt + F10`, `Ctrl + Shift + R` for recording).
+Click any hotkey button in Settings to bind a custom single key or modifier combination. Press `Backspace` to clear a binding or `Esc` to cancel.
 
 ## Configuration
 
@@ -75,7 +85,12 @@ Settings are stored in `settings.ini` alongside `ZFrame.exe`. The file is create
 
 | Key | Description | Default |
 | :--- | :--- | :--- |
-| `OutputDir` | Destination folder for screenshots and videos | `%USERPROFILE%\Videos\ZFrame` |
+| `OutputDir` | Destination folder for screenshots and videos (normalized) | `%USERPROFILE%\Videos\ZFrame` |
+| `AfterRecording` | `0` = Do nothing (open from Tray), `1` = Open Trimmer if Bookmarked, `2` = Always open Clip Trimmer | `0` |
+| `SortByAppFolder` | Auto-sort captures into `Desktop` or app/game subfolders (`0`/`1`) | `1` |
+| `CaptureTarget` | `0` = Full Screen (Primary Display), `1` = Specific Window / Process | `0` |
+| `TargetProcess` | Executable basename for window/process target (e.g. `chrome.exe`) | `""` |
+| `TargetWindowTitle` | Preferred window title for disambiguating multi-window processes | `""` |
 | `GpuAdapter` | Reboot-stable GPU ID (`VVVV:DDDD:Name`), or empty for Auto priority | `""` |
 | `EncoderBackend` | `0` = Auto, `1` = NVIDIA NVENC Direct, `2` = Universal GPU (MF HW) | `0` |
 | `Codec` | `0` = HEVC, `1` = AV1, `2` = H.264 | `0` |

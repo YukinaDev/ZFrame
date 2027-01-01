@@ -10,8 +10,11 @@ add_executable(ZFrame WIN32
     src/config.cpp
     src/error_log.cpp
     src/gpu_selector.cpp
+    src/window_list.cpp
     src/d3d_capture.cpp
     src/screenshot.cpp
+    src/region_capture.cpp
+    src/clip_trimmer.cpp
     src/nvenc_encoder.cpp
     src/audio_mixer.cpp
     src/mp4_writer.cpp
@@ -66,4 +69,7 @@ target_link_libraries(ZFrame PRIVATE
     gdi32.lib
     gdiplus.lib
     user32.lib
+    runtimeobject.lib
+    psapi.lib
+    version.lib
 )

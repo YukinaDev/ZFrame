@@ -22,6 +22,11 @@ GUID CodecToMFSubtype(VideoCodec c) {
 }
 
 std::wstring FormatHr(const wchar_t* where, HRESULT hr) {
+    if (hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) ||
+        hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+        hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) {
+        return AppConfig::FormatWritePermissionHint(L"", static_cast<DWORD>(hr & 0xFFFF));
+    }
     std::wstringstream ss;
     ss << where << L" failed (0x" << std::hex << hr << L").";
     return ss.str();
@@ -209,6 +214,10 @@ bool Mp4Writer::Initialize(const std::wstring& filePath,
 
     if (FAILED(hr)) {
         m_writer.Reset();
+        if (m_mfStarted) {
+            MFShutdown();
+            m_mfStarted = false;
+        }
         return false;
     }
 
@@ -456,6 +465,10 @@ bool Mp4Writer::InitializeHardwareEncode(const std::wstring& filePath,
     if (FAILED(hr)) {
         m_writer.Reset();
         m_dxgiManager.Reset();
+        if (m_mfStarted) {
+            MFShutdown();
+            m_mfStarted = false;
+        }
         return false;
     }
 
@@ -550,12 +563,19 @@ bool Mp4Writer::WriteAudioSample(const int16_t* pcm, size_t frameCount, int64_t 
 
 bool Mp4Writer::Finalize() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_open || !m_writer) return true;
-    HRESULT hr = m_writer->Finalize();
-    m_writer.Reset();
-    m_dxgiManager.Reset();
-    m_open = false;
-    return SUCCEEDED(hr);
+    bool ok = true;
+    if (m_open && m_writer) {
+        HRESULT hr = m_writer->Finalize();
+        ok = SUCCEEDED(hr);
+        m_writer.Reset();
+        m_dxgiManager.Reset();
+        m_open = false;
+    }
+    if (m_mfStarted) {
+        MFShutdown();
+        m_mfStarted = false;
+    }
+    return ok;
 }
 
 } // namespace zframe

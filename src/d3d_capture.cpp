@@ -1,17 +1,58 @@
 #include "d3d_capture.h"
+#include "window_list.h"
 #include <d3d10.h>
+#include <unknwn.h>
+#include <inspectable.h>
+#include <roapi.h>
+#include <wrl/wrappers/corewrappers.h>
+#include <windows.foundation.h>
+#include <windows.graphics.capture.h>
+#include <Windows.Graphics.Capture.Interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <algorithm>
 #include <sstream>
 
 using Microsoft::WRL::ComPtr;
+using Microsoft::WRL::Wrappers::HStringReference;
+
+namespace WGC = ABI::Windows::Graphics::Capture;
+namespace WGD = ABI::Windows::Graphics::DirectX;
+namespace WGD11 = ABI::Windows::Graphics::DirectX::Direct3D11;
 
 namespace zframe {
+
+D3DCapture::D3DCapture() = default;
 
 D3DCapture::~D3DCapture() {
     Shutdown();
 }
 
+void D3DCapture::CloseWgc() {
+    if (m_wgcSession) {
+        ComPtr<ABI::Windows::Foundation::IClosable> closable;
+        if (SUCCEEDED(m_wgcSession.As(&closable)) && closable) {
+            closable->Close();
+        }
+        m_wgcSession.Reset();
+    }
+    if (m_wgcPool) {
+        ComPtr<ABI::Windows::Foundation::IClosable> closable;
+        if (SUCCEEDED(m_wgcPool.As(&closable)) && closable) {
+            closable->Close();
+        }
+        m_wgcPool.Reset();
+    }
+    m_wgcItem.Reset();
+    m_wgcDevice.Reset();
+    m_wgcHwnd = nullptr;
+    m_wgcPoolW = 0;
+    m_wgcPoolH = 0;
+    m_useWgc = false;
+}
+
 void D3DCapture::Shutdown() {
     std::lock_guard<std::mutex> lock(m_frameMutex);
+    CloseWgc();
     m_vpInputView.Reset();
     m_vp.Reset();
     m_vpEnum.Reset();
@@ -19,6 +60,10 @@ void D3DCapture::Shutdown() {
     m_videoDevice.Reset();
     m_lastBgraTex.Reset();
     m_dupl.Reset();
+    if (m_context) {
+        m_context->ClearState();
+        m_context->Flush();
+    }
     m_context.Reset();
     m_device.Reset();
     m_output1.Reset();
@@ -36,6 +81,20 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
     Shutdown();
     m_needVideoProcessor = needVideoProcessor;
 
+    bool wantWindow = (cfg && cfg->captureTarget == CaptureTargetMode::WindowProcess);
+    HWND targetHwnd = nullptr;
+    HMONITOR targetMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+
+    if (wantWindow) {
+        targetHwnd = ResolveTargetWindow(*cfg);
+        if (!targetHwnd) {
+            errMsg = L"Target window or process is not running or is minimized.";
+            return false;
+        }
+        HMONITOR winMon = MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTOPRIMARY);
+        if (winMon) targetMon = winMon;
+    }
+
     ComPtr<IDXGIFactory1> factory;
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
     if (FAILED(hr)) {
@@ -43,8 +102,6 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
         return false;
     }
 
-    // Bind specifically to the DXGI adapter owning the primary monitor (RTX GPU on dual-GPU systems).
-    HMONITOR hPrimary = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
     ComPtr<IDXGIAdapter1> foundAdapter;
     ComPtr<IDXGIOutput> foundOutput;
     DXGI_OUTPUT_DESC foundOutDesc{};
@@ -56,6 +113,7 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
         DXGI_ADAPTER_DESC1 aDesc{};
         adapter->GetDesc1(&aDesc);
         if (aDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+        if (aDesc.VendorId == 0x1414u) continue;
 
         for (UINT o = 0; ; ++o) {
             ComPtr<IDXGIOutput> output;
@@ -63,7 +121,7 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
 
             DXGI_OUTPUT_DESC oDesc{};
             if (SUCCEEDED(output->GetDesc(&oDesc)) && oDesc.AttachedToDesktop) {
-                if (oDesc.Monitor == hPrimary) {
+                if (oDesc.Monitor == targetMon) {
                     foundAdapter = adapter;
                     foundOutput = output;
                     foundOutDesc = oDesc;
@@ -76,19 +134,22 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
                 }
             }
         }
-        if (foundOutput && foundOutDesc.Monitor == hPrimary) break;
+        if (foundOutput && foundOutDesc.Monitor == targetMon) break;
     }
 
-    if (!foundAdapter || !foundOutput) {
+    if (!foundAdapter) {
+        errMsg = L"No suitable hardware display adapter found.";
+        return false;
+    }
+    if (!wantWindow && !foundOutput) {
         errMsg = L"Primary display output not found.";
         return false;
     }
 
     m_adapter = foundAdapter;
-    hr = foundOutput.As(&m_output1);
-    if (FAILED(hr)) {
-        errMsg = L"Primary display does not support IDXGIOutput1.";
-        return false;
+    if (foundOutput) {
+        foundOutput.As(&m_output1);
+        m_desktopRect = foundOutDesc.DesktopCoordinates;
     }
 
     DXGI_ADAPTER_DESC1 desc{};
@@ -96,15 +157,6 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
     m_adapterName = desc.Description;
     m_vendorId = desc.VendorId;
     m_adapterLuid = desc.AdapterLuid;
-    m_desktopRect = foundOutDesc.DesktopCoordinates;
-    m_width = static_cast<UINT>(m_desktopRect.right - m_desktopRect.left);
-    m_height = static_cast<UINT>(m_desktopRect.bottom - m_desktopRect.top);
-    if (cfg) {
-        cfg->ResolveOutputResolution(m_width, m_height, m_outWidth, m_outHeight);
-    } else {
-        m_outWidth = m_width;
-        m_outHeight = m_height;
-    }
 
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     if (m_needVideoProcessor) flags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
@@ -125,7 +177,6 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
         &m_context
     );
     if (FAILED(hr) && m_needVideoProcessor) {
-        // Retry without VIDEO_SUPPORT flag just in case driver rejects it.
         flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         hr = D3D11CreateDevice(
             m_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
@@ -145,6 +196,30 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
         mt->SetMultithreadProtected(TRUE);
     }
 
+    if (wantWindow) {
+        if (!InitWgcCapture(targetHwnd, errMsg)) {
+            Shutdown();
+            return false;
+        }
+    } else {
+        if (!m_output1) {
+            errMsg = L"Primary display does not support IDXGIOutput1.";
+            Shutdown();
+            return false;
+        }
+        m_width = static_cast<UINT>(m_desktopRect.right - m_desktopRect.left);
+        m_height = static_cast<UINT>(m_desktopRect.bottom - m_desktopRect.top);
+    }
+
+    if (cfg) {
+        cfg->ResolveOutputResolution(m_width, m_height, m_outWidth, m_outHeight);
+    } else {
+        m_outWidth = m_width;
+        m_outHeight = m_height;
+    }
+    m_outWidth = std::max(320u, m_outWidth) & ~1u;
+    m_outHeight = std::max(240u, m_outHeight) & ~1u;
+
     // Persistent GPU texture storing the latest captured BGRA frame.
     D3D11_TEXTURE2D_DESC td{};
     td.Width = m_width;
@@ -158,15 +233,20 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
     hr = m_device->CreateTexture2D(&td, nullptr, &m_lastBgraTex);
     if (FAILED(hr)) {
         errMsg = L"Failed to create GPU BGRA capture texture.";
+        Shutdown();
         return false;
     }
 
-    if (!InitDuplication(errMsg)) {
-        return false;
+    if (!wantWindow) {
+        if (!InitDuplication(errMsg)) {
+            Shutdown();
+            return false;
+        }
     }
 
     if (m_needVideoProcessor) {
         if (!InitVideoProcessor(errMsg)) {
+            Shutdown();
             return false;
         }
     }
@@ -184,6 +264,216 @@ bool D3DCapture::InitDuplication(std::wstring& errMsg) {
         return false;
     }
     return true;
+}
+
+bool D3DCapture::InitWgcCapture(HWND targetHwnd, std::wstring& errMsg) {
+    ComPtr<IDXGIDevice> dxgiDevice;
+    HRESULT hr = m_device.As(&dxgiDevice);
+    if (FAILED(hr)) {
+        errMsg = L"Failed to query IDXGIDevice for WGC.";
+        return false;
+    }
+
+    ComPtr<IInspectable> inspectableDev;
+    hr = CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.Get(), &inspectableDev);
+    if (FAILED(hr) || !inspectableDev) {
+        std::wstringstream ss;
+        ss << L"CreateDirect3D11DeviceFromDXGIDevice failed (0x" << std::hex << hr << L").";
+        errMsg = ss.str();
+        return false;
+    }
+    hr = inspectableDev.As(&m_wgcDevice);
+    if (FAILED(hr) || !m_wgcDevice) {
+        errMsg = L"Failed to obtain IDirect3DDevice for WGC.";
+        return false;
+    }
+
+    ComPtr<IGraphicsCaptureItemInterop> itemInterop;
+    hr = RoGetActivationFactory(
+        HStringReference(RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureItem).Get(),
+        IID_PPV_ARGS(&itemInterop)
+    );
+    if (FAILED(hr) || !itemInterop) {
+        std::wstringstream ss;
+        ss << L"Windows Graphics Capture is not available (0x" << std::hex << hr << L").";
+        errMsg = ss.str();
+        return false;
+    }
+
+    hr = itemInterop->CreateForWindow(targetHwnd, IID_PPV_ARGS(&m_wgcItem));
+    if (FAILED(hr) || !m_wgcItem) {
+        std::wstringstream ss;
+        ss << L"CreateForWindow failed (0x" << std::hex << hr << L").";
+        errMsg = ss.str();
+        return false;
+    }
+
+    ABI::Windows::Graphics::SizeInt32 itemSize{};
+    if (FAILED(m_wgcItem->get_Size(&itemSize)) || itemSize.Width <= 0 || itemSize.Height <= 0) {
+        RECT wr{};
+        if (GetWindowRect(targetHwnd, &wr)) {
+            itemSize.Width = std::max(2L, wr.right - wr.left);
+            itemSize.Height = std::max(2L, wr.bottom - wr.top);
+        } else {
+            itemSize.Width = 640;
+            itemSize.Height = 360;
+        }
+    }
+
+    m_width = static_cast<UINT>(std::max(2, itemSize.Width));
+    m_height = static_cast<UINT>(std::max(2, itemSize.Height));
+    m_wgcPoolW = itemSize.Width;
+    m_wgcPoolH = itemSize.Height;
+    m_wgcHwnd = targetHwnd;
+
+    ComPtr<WGC::IDirect3D11CaptureFramePoolStatics2> poolStatics2;
+    hr = RoGetActivationFactory(
+        HStringReference(RuntimeClass_Windows_Graphics_Capture_Direct3D11CaptureFramePool).Get(),
+        IID_PPV_ARGS(&poolStatics2)
+    );
+    if (FAILED(hr) || !poolStatics2) {
+        std::wstringstream ss;
+        ss << L"Direct3D11CaptureFramePoolStatics2 unavailable (0x" << std::hex << hr << L").";
+        errMsg = ss.str();
+        return false;
+    }
+
+    hr = poolStatics2->CreateFreeThreaded(
+        m_wgcDevice.Get(),
+        WGD::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+        2,
+        itemSize,
+        &m_wgcPool
+    );
+    if (FAILED(hr) || !m_wgcPool) {
+        std::wstringstream ss;
+        ss << L"WGC CreateFreeThreaded failed (0x" << std::hex << hr << L").";
+        errMsg = ss.str();
+        return false;
+    }
+
+    hr = m_wgcPool->CreateCaptureSession(m_wgcItem.Get(), &m_wgcSession);
+    if (FAILED(hr) || !m_wgcSession) {
+        std::wstringstream ss;
+        ss << L"WGC CreateCaptureSession failed (0x" << std::hex << hr << L").";
+        errMsg = ss.str();
+        return false;
+    }
+
+    ComPtr<WGC::IGraphicsCaptureSession2> sess2;
+    if (SUCCEEDED(m_wgcSession.As(&sess2)) && sess2) {
+        sess2->put_IsCursorCaptureEnabled(TRUE);
+    }
+    ComPtr<WGC::IGraphicsCaptureSession3> sess3;
+    if (SUCCEEDED(m_wgcSession.As(&sess3)) && sess3) {
+        sess3->put_IsBorderRequired(FALSE);
+    }
+
+    hr = m_wgcSession->StartCapture();
+    if (FAILED(hr)) {
+        std::wstringstream ss;
+        ss << L"WGC StartCapture failed (0x" << std::hex << hr << L").";
+        errMsg = ss.str();
+        return false;
+    }
+
+    m_useWgc = true;
+    return true;
+}
+
+void D3DCapture::ResizeWgcResources(UINT newW, UINT newH) {
+    newW = std::max(2u, newW);
+    newH = std::max(2u, newH);
+    if (newW == m_width && newH == m_height) return;
+
+    m_width = newW;
+    m_height = newH;
+    m_wgcPoolW = static_cast<INT32>(newW);
+    m_wgcPoolH = static_cast<INT32>(newH);
+
+    if (m_wgcPool && m_wgcDevice) {
+        ABI::Windows::Graphics::SizeInt32 sz{ m_wgcPoolW, m_wgcPoolH };
+        m_wgcPool->Recreate(m_wgcDevice.Get(), WGD::DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, sz);
+    }
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = m_width;
+    td.Height = m_height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+
+    ComPtr<ID3D11Texture2D> newTex;
+    if (SUCCEEDED(m_device->CreateTexture2D(&td, nullptr, &newTex))) {
+        m_lastBgraTex = newTex;
+        if (m_needVideoProcessor && m_videoDevice && m_videoContext && m_vpEnum && m_vp) {
+            m_vpInputView.Reset();
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+            ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            m_videoDevice->CreateVideoProcessorInputView(m_lastBgraTex.Get(), m_vpEnum.Get(), &ivd, &m_vpInputView);
+
+            RECT srcRect{ 0, 0, static_cast<LONG>(m_width), static_cast<LONG>(m_height) };
+            m_videoContext->VideoProcessorSetStreamSourceRect(m_vp.Get(), 0, TRUE, &srcRect);
+        }
+    }
+}
+
+bool D3DCapture::AcquireWgcFrame(UINT timeoutMs, bool* outWasTimeout, bool* outFatalError) {
+    if (!m_wgcPool || !m_wgcHwnd || !IsWindow(m_wgcHwnd)) {
+        if (outFatalError) *outFatalError = true;
+        return false;
+    }
+
+    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    ComPtr<WGC::IDirect3D11CaptureFrame> frame;
+
+    for (;;) {
+        HRESULT hr = m_wgcPool->TryGetNextFrame(&frame);
+        if (SUCCEEDED(hr) && frame) break;
+        if (timeoutMs == 0 || GetTickCount64() >= deadline) {
+            if (outWasTimeout) *outWasTimeout = true;
+            return false;
+        }
+        Sleep(2);
+    }
+
+    bool copied = false;
+    ABI::Windows::Graphics::SizeInt32 contentSize{};
+    bool gotSize = SUCCEEDED(frame->get_ContentSize(&contentSize)) && contentSize.Width > 0 && contentSize.Height > 0;
+
+    ComPtr<WGD11::IDirect3DSurface> surface;
+    if (SUCCEEDED(frame->get_Surface(&surface)) && surface) {
+        ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> access;
+        if (SUCCEEDED(surface.As(&access)) && access) {
+            ComPtr<ID3D11Texture2D> frameTex;
+            if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&frameTex))) && frameTex) {
+                std::lock_guard<std::mutex> lock(m_frameMutex);
+                if (gotSize && (contentSize.Width != m_wgcPoolW || contentSize.Height != m_wgcPoolH)) {
+                    ResizeWgcResources(static_cast<UINT>(contentSize.Width), static_cast<UINT>(contentSize.Height));
+                }
+
+                D3D11_TEXTURE2D_DESC srcDesc{};
+                frameTex->GetDesc(&srcDesc);
+                UINT copyW = std::min(srcDesc.Width, m_width);
+                UINT copyH = std::min(srcDesc.Height, m_height);
+                if (copyW > 0 && copyH > 0 && m_lastBgraTex) {
+                    D3D11_BOX box{ 0, 0, 0, copyW, copyH, 1 };
+                    m_context->CopySubresourceRegion(m_lastBgraTex.Get(), 0, 0, 0, 0, frameTex.Get(), 0, &box);
+                    m_hasFrame = true;
+                    copied = true;
+                }
+            }
+        }
+    }
+
+    ComPtr<ABI::Windows::Foundation::IClosable> closable;
+    if (SUCCEEDED(frame.As(&closable)) && closable) {
+        closable->Close();
+    }
+    return copied;
 }
 
 bool D3DCapture::InitVideoProcessor(std::wstring& errMsg) {
@@ -222,28 +512,24 @@ bool D3DCapture::InitVideoProcessor(std::wstring& errMsg) {
         return false;
     }
 
-    // Input: BGRA full-range BT.709 / sRGB
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCS{};
-    inCS.Usage = 0;         // Playback
-    inCS.RGB_Range = 0;     // 0..255 Full range
-    inCS.YCbCr_Matrix = 1;  // BT.709
+    inCS.Usage = 0;
+    inCS.RGB_Range = 0;
+    inCS.YCbCr_Matrix = 1;
     inCS.YCbCr_xvYCC = 0;
     inCS.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
     m_videoContext->VideoProcessorSetStreamColorSpace(m_vp.Get(), 0, &inCS);
 
-    // Output: NV12 studio-range BT.709
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCS{};
     outCS.Usage = 0;
     outCS.RGB_Range = 0;
-    outCS.YCbCr_Matrix = 1; // BT.709
+    outCS.YCbCr_Matrix = 1;
     outCS.YCbCr_xvYCC = 0;
     outCS.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
     m_videoContext->VideoProcessorSetOutputColorSpace(m_vp.Get(), &outCS);
 
-    // Disable automatic processing filters so colors stay exact & overhead stays zero.
     m_videoContext->VideoProcessorSetStreamAutoProcessingMode(m_vp.Get(), 0, FALSE);
 
-    // Explicit source/destination/target rects enable single-pass GPU BGRA->NV12 conversion + scaling.
     RECT srcRect{ 0, 0, static_cast<LONG>(m_width), static_cast<LONG>(m_height) };
     RECT dstRect{ 0, 0, static_cast<LONG>(m_outWidth), static_cast<LONG>(m_outHeight) };
     m_videoContext->VideoProcessorSetStreamSourceRect(m_vp.Get(), 0, TRUE, &srcRect);
@@ -269,6 +555,10 @@ bool D3DCapture::InitVideoProcessor(std::wstring& errMsg) {
 bool D3DCapture::AcquireFrame(UINT timeoutMs, bool* outWasTimeout, bool* outFatalError) {
     if (outWasTimeout) *outWasTimeout = false;
     if (outFatalError) *outFatalError = false;
+
+    if (m_useWgc) {
+        return AcquireWgcFrame(timeoutMs, outWasTimeout, outFatalError);
+    }
 
     if (!m_dupl) {
         std::wstring ignored;
@@ -299,7 +589,6 @@ bool D3DCapture::AcquireFrame(UINT timeoutMs, bool* outWasTimeout, bool* outFata
     }
 
     bool copied = false;
-    // Ignore pointer-only updates on the very first acquisition when no desktop image has been presented yet.
     if (info.LastPresentTime.QuadPart != 0 || !m_hasFrame) {
         if (info.LastPresentTime.QuadPart != 0) {
             ComPtr<ID3D11Texture2D> frameTex;

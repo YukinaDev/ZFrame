@@ -1,7 +1,9 @@
 #pragma once
 #include "config.h"
 #include "d3d_capture.h"
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace zframe {
 
@@ -12,6 +14,14 @@ struct ScreenshotResult {
     UINT         height = 0;
     std::wstring error;
 };
+
+// Captures the primary display (or reuses an active D3DCapture) into a tightly packed opaque BGRA buffer.
+bool CaptureDesktopBgra(D3DCapture* activeCapture, std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH, std::wstring& err);
+
+// Saves a BGRA buffer via WIC (PNG/JPEG) and/or copies CF_DIB to clipboard.
+ScreenshotResult SaveBgraBufferPublic(const AppConfig& cfg, const std::wstring& customPath,
+                                      UINT w, UINT h, const uint8_t* data, UINT stride,
+                                      bool forceClipboardOnly = false);
 
 // Saves a single native-resolution screenshot using an active D3DCapture (zero extra DXGI duplication).
 ScreenshotResult SaveScreenshotFromCapture(D3DCapture& capture, const AppConfig& cfg, const std::wstring& customPath = L"");

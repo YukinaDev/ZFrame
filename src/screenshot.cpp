@@ -1,5 +1,6 @@
 #include "screenshot.h"
 #include <wincodec.h>
+#include <cstring>
 #include <vector>
 #include <cwchar>
 
@@ -17,7 +18,7 @@ std::wstring BuildScreenshotPath(const AppConfig& cfg) {
     swprintf_s(file, L"ZFrame_%04u%02u%02u_%02u%02u%02u_%03u.%s",
         st.wYear, st.wMonth, st.wDay,
         st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, ext);
-    return cfg.outputDir + L"\\" + file;
+    return AppConfig::JoinPath(cfg.outputDir, file);
 }
 
 bool CopyBgraToClipboard(UINT w, UINT h, const uint8_t* src, UINT stride) {
@@ -38,14 +39,14 @@ bool CopyBgraToClipboard(UINT w, UINT h, const uint8_t* src, UINT stride) {
         ZeroMemory(bi, sizeof(*bi));
         bi->biSize = sizeof(*bi);
         bi->biWidth = static_cast<LONG>(w);
-        bi->biHeight = -static_cast<LONG>(h); // top-down
+        bi->biHeight = -static_cast<LONG>(h);
         bi->biPlanes = 1;
         bi->biBitCount = 32;
         bi->biCompression = BI_RGB;
 
         uint8_t* pixels = dst + sizeof(*bi);
         for (UINT y = 0; y < h; ++y) {
-            memcpy(pixels + y * dibRowBytes, src + static_cast<SIZE_T>(y) * stride, dibRowBytes);
+            std::memcpy(pixels + y * dibRowBytes, src + static_cast<SIZE_T>(y) * stride, dibRowBytes);
         }
         GlobalUnlock(hMem);
         SetClipboardData(CF_DIB, hMem);
@@ -76,7 +77,13 @@ bool WriteImageWithWIC(const std::wstring& path, ScreenshotFormat fmt, UINT w, U
 
     hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
     if (FAILED(hr)) {
-        err = L"Failed to create output image file.";
+        if (hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) ||
+            hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+            hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) {
+            err = L"Cannot write image file. Check folder permissions or allow ZFrame.exe in Windows Defender Controlled Folder Access.";
+        } else {
+            err = L"Failed to create output image file.";
+        }
         return false;
     }
 
@@ -160,60 +167,28 @@ bool WriteImageWithWIC(const std::wstring& path, ScreenshotFormat fmt, UINT w, U
     return true;
 }
 
-ScreenshotResult SaveBgraBuffer(const AppConfig& cfg, const std::wstring& customPath, UINT w, UINT h, const uint8_t* data, UINT stride) {
-    ScreenshotResult res;
-    res.width = w;
-    res.height = h;
-    res.filePath = customPath.empty() ? BuildScreenshotPath(cfg) : customPath;
-
-    if (!customPath.empty()) {
-        size_t slash = customPath.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) {
-            AppConfig::EnsureDirectoryExists(customPath.substr(0, slash));
+void CopyOpaqueBgra(const uint8_t* src, UINT srcStride, UINT w, UINT h, std::vector<uint8_t>& outBgra) {
+    UINT dstStride = w * 4;
+    outBgra.resize(static_cast<size_t>(dstStride) * h);
+    for (UINT y = 0; y < h; ++y) {
+        const uint8_t* s = src + static_cast<size_t>(y) * srcStride;
+        uint8_t* d = outBgra.data() + static_cast<size_t>(y) * dstStride;
+        for (UINT x = 0; x < w; ++x) {
+            d[x * 4 + 0] = s[x * 4 + 0];
+            d[x * 4 + 1] = s[x * 4 + 1];
+            d[x * 4 + 2] = s[x * 4 + 2];
+            d[x * 4 + 3] = 255;
         }
-    } else {
-        AppConfig::EnsureDirectoryExists(cfg.outputDir);
     }
-
-    // Ensure opaque alpha channel (some DXGI desktop frames leave alpha=0 in BGRA).
-    std::vector<uint8_t> opaque;
-    const uint8_t* writePtr = data;
-    UINT writeStride = stride;
-    if (cfg.screenshotFormat == ScreenshotFormat::PNG) {
-        writeStride = w * 4;
-        opaque.resize(static_cast<size_t>(writeStride) * h);
-        for (UINT y = 0; y < h; ++y) {
-            const uint8_t* s = data + static_cast<size_t>(y) * stride;
-            uint8_t* d = opaque.data() + static_cast<size_t>(y) * writeStride;
-            for (UINT x = 0; x < w; ++x) {
-                d[x * 4 + 0] = s[x * 4 + 0];
-                d[x * 4 + 1] = s[x * 4 + 1];
-                d[x * 4 + 2] = s[x * 4 + 2];
-                d[x * 4 + 3] = 255;
-            }
-        }
-        writePtr = opaque.data();
-    }
-
-    if (!WriteImageWithWIC(res.filePath, cfg.screenshotFormat, w, h, writePtr, writeStride, res.error)) {
-        return res;
-    }
-
-    if (cfg.copyToClipboard && customPath.empty()) {
-        CopyBgraToClipboard(w, h, writePtr, writeStride);
-    }
-
-    res.ok = true;
-    return res;
 }
 
-ScreenshotResult FallbackBitBltScreenshot(const AppConfig& cfg, const std::wstring& customPath) {
-    ScreenshotResult res;
-    int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+bool CaptureBitBltBgra(std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH, std::wstring& err) {
     int w = GetSystemMetrics(SM_CXSCREEN);
     int h = GetSystemMetrics(SM_CYSCREEN);
-    x = 0; y = 0; // primary monitor
+    if (w <= 0 || h <= 0) {
+        err = L"Invalid primary display size.";
+        return false;
+    }
 
     HDC hdcScreen = GetDC(nullptr);
     HDC hdcMem = CreateCompatibleDC(hdcScreen);
@@ -232,60 +207,138 @@ ScreenshotResult FallbackBitBltScreenshot(const AppConfig& cfg, const std::wstri
         if (hBmp) DeleteObject(hBmp);
         DeleteDC(hdcMem);
         ReleaseDC(nullptr, hdcScreen);
-        res.error = L"BitBlt fallback failed to create DIBSection.";
-        return res;
+        err = L"BitBlt fallback failed to create DIBSection.";
+        return false;
     }
 
     HGDIOBJ old = SelectObject(hdcMem, hBmp);
-    BitBlt(hdcMem, 0, 0, w, h, hdcScreen, x, y, SRCCOPY | CAPTUREBLT);
+    BitBlt(hdcMem, 0, 0, w, h, hdcScreen, 0, 0, SRCCOPY | CAPTUREBLT);
     SelectObject(hdcMem, old);
 
-    res = SaveBgraBuffer(cfg, customPath, static_cast<UINT>(w), static_cast<UINT>(h),
-        static_cast<const uint8_t*>(bits), static_cast<UINT>(w * 4));
+    outW = static_cast<UINT>(w);
+    outH = static_cast<UINT>(h);
+    CopyOpaqueBgra(static_cast<const uint8_t*>(bits), outW * 4, outW, outH, outBgra);
 
     DeleteObject(hBmp);
     DeleteDC(hdcMem);
     ReleaseDC(nullptr, hdcScreen);
-    return res;
+    return true;
+}
+
+bool ExtractFromCapture(D3DCapture& cap, std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH, std::wstring& err) {
+    ComPtr<ID3D11Texture2D> staging;
+    if (!cap.CopyLastFrameToStaging(staging, outW, outH)) {
+        err = L"No captured frame available.";
+        return false;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(cap.GetContext()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        err = L"Failed to map staging texture.";
+        return false;
+    }
+    CopyOpaqueBgra(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, outW, outH, outBgra);
+    cap.GetContext()->Unmap(staging.Get(), 0);
+    return true;
 }
 
 } // namespace
 
-ScreenshotResult SaveScreenshotFromCapture(D3DCapture& capture, const AppConfig& cfg, const std::wstring& customPath) {
-    ScreenshotResult res;
-    ComPtr<ID3D11Texture2D> staging;
-    UINT w = 0, h = 0;
-    if (!capture.CopyLastFrameToStaging(staging, w, h)) {
-        res.error = L"No captured frame available.";
-        return res;
+bool CaptureDesktopBgra(D3DCapture* activeCapture, std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH, std::wstring& err) {
+    if (activeCapture && !activeCapture->IsWindowCapture() && activeCapture->HasValidFrame()) {
+        if (ExtractFromCapture(*activeCapture, outBgra, outW, outH, err)) {
+            return true;
+        }
     }
 
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    HRESULT hr = capture.GetContext()->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-    if (FAILED(hr)) {
-        res.error = L"Failed to map staging texture.";
-        return res;
-    }
-
-    res = SaveBgraBuffer(cfg, customPath, w, h, static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch);
-    capture.GetContext()->Unmap(staging.Get(), 0);
-    return res;
-}
-
-ScreenshotResult TakeStandaloneScreenshot(const AppConfig& cfg, const std::wstring& customPath) {
     D3DCapture cap;
-    std::wstring err;
-    if (cap.Initialize(false, err)) {
-        // Wait briefly for a real presented DXGI frame (LastPresentTime != 0).
+    std::wstring dxErr;
+    if (cap.Initialize(false, dxErr)) {
         for (int attempt = 0; attempt < 5; ++attempt) {
             bool timeout = false, fatal = false;
             if (cap.AcquireFrame(200, &timeout, &fatal) && cap.HasValidFrame()) {
-                return SaveScreenshotFromCapture(cap, cfg, customPath);
+                if (ExtractFromCapture(cap, outBgra, outW, outH, err)) {
+                    return true;
+                }
+                break;
             }
             if (fatal) break;
         }
     }
-    return FallbackBitBltScreenshot(cfg, customPath);
+
+    return CaptureBitBltBgra(outBgra, outW, outH, err);
+}
+
+ScreenshotResult SaveBgraBufferPublic(const AppConfig& cfg, const std::wstring& customPath,
+                                      UINT w, UINT h, const uint8_t* data, UINT stride,
+                                      bool forceClipboardOnly) {
+    ScreenshotResult res;
+    res.width = w;
+    res.height = h;
+
+    std::vector<uint8_t> opaque;
+    const uint8_t* writePtr = data;
+    UINT writeStride = stride;
+    if (forceClipboardOnly || cfg.screenshotFormat == ScreenshotFormat::PNG) {
+        CopyOpaqueBgra(data, stride, w, h, opaque);
+        writePtr = opaque.data();
+        writeStride = w * 4;
+    }
+
+    if (forceClipboardOnly) {
+        if (!CopyBgraToClipboard(w, h, writePtr, writeStride)) {
+            res.error = L"Failed to copy image to clipboard.";
+            return res;
+        }
+        res.ok = true;
+        return res;
+    }
+
+    if (!customPath.empty()) {
+        size_t slash = customPath.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            std::wstring dir = customPath.substr(0, slash);
+            if (!AppConfig::EnsureDirectoryForCapture(dir, res.error)) {
+                return res;
+            }
+        }
+        res.filePath = customPath;
+    } else {
+        if (!AppConfig::EnsureDirectoryForCapture(cfg.outputDir, res.error)) {
+            return res;
+        }
+        res.filePath = BuildScreenshotPath(cfg);
+    }
+
+    if (!WriteImageWithWIC(res.filePath, cfg.screenshotFormat, w, h, writePtr, writeStride, res.error)) {
+        return res;
+    }
+
+    if (cfg.copyToClipboard && customPath.empty()) {
+        CopyBgraToClipboard(w, h, writePtr, writeStride);
+    }
+
+    res.ok = true;
+    return res;
+}
+
+ScreenshotResult SaveScreenshotFromCapture(D3DCapture& capture, const AppConfig& cfg, const std::wstring& customPath) {
+    ScreenshotResult res;
+    std::vector<uint8_t> bgra;
+    UINT w = 0, h = 0;
+    if (!ExtractFromCapture(capture, bgra, w, h, res.error)) {
+        return res;
+    }
+    return SaveBgraBufferPublic(cfg, customPath, w, h, bgra.data(), w * 4, false);
+}
+
+ScreenshotResult TakeStandaloneScreenshot(const AppConfig& cfg, const std::wstring& customPath) {
+    ScreenshotResult res;
+    std::vector<uint8_t> bgra;
+    UINT w = 0, h = 0;
+    if (!CaptureDesktopBgra(nullptr, bgra, w, h, res.error)) {
+        return res;
+    }
+    return SaveBgraBufferPublic(cfg, customPath, w, h, bgra.data(), w * 4, false);
 }
 
 } // namespace zframe

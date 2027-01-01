@@ -42,8 +42,24 @@ enum class ResolutionMode : int {
     Custom    = 5
 };
 
+enum class CaptureTargetMode : int {
+    FullScreen    = 0,
+    WindowProcess = 1
+};
+
+enum class AfterRecordingAction : int {
+    DoNothing               = 0,
+    OpenTrimmerIfBookmarked = 1,
+    AlwaysOpenTrimmer       = 2
+};
+
 struct AppConfig {
     std::wstring outputDir;
+
+    CaptureTargetMode captureTarget = CaptureTargetMode::FullScreen;
+    std::wstring      targetProcessName;
+    std::wstring      targetWindowTitle;
+    HWND              targetHwnd    = nullptr; // runtime-only, not persisted
 
     EncoderBackend encoderBackend = EncoderBackend::Auto;
     std::wstring   gpuAdapterId;          // empty = Auto (recommended)
@@ -68,21 +84,37 @@ struct AppConfig {
 
     UINT hotkeyScreenshotMods = MOD_ALT;
     UINT hotkeyScreenshotVk   = VK_F1;
+    UINT hotkeyRegionMods     = MOD_ALT;
+    UINT hotkeyRegionVk       = VK_F2;
     UINT hotkeyRecordMods     = MOD_ALT;
     UINT hotkeyRecordVk       = VK_F9;
+    UINT hotkeyBookmarkMods   = MOD_ALT;
+    UINT hotkeyBookmarkVk     = VK_F8;
 
+    AfterRecordingAction afterRecording = AfterRecordingAction::DoNothing;
     bool startWithWindows = false;
+    bool sortByAppFolder  = true;
 
     static AppConfig Load();
     bool Save() const;
 
     void ResolveOutputResolution(UINT srcW, UINT srcH, UINT& outW, UINT& outH) const;
+    std::wstring ResolveSaveDirectory(const std::wstring& subfolder) const;
+    std::wstring EstimateSizeText(UINT dispW, UINT dispH) const;
 
     static std::wstring GetExeDir();
     static std::wstring GetIniPath();
     static std::wstring GetDefaultOutputDir();
+    static std::wstring NormalizeDirectoryPath(std::wstring path);
+    static std::wstring JoinPath(const std::wstring& dir, const std::wstring& file);
+    static std::wstring FormatWritePermissionHint(const std::wstring& dir, DWORD win32Err);
     static bool EnsureDirectoryExists(const std::wstring& path);
+    static bool EnsureDirectoryForCapture(const std::wstring& rawPath, std::wstring& errReason);
+    static bool TestDirectoryWritable(const std::wstring& rawPath, std::wstring& errReason);
     static std::wstring FormatHotkey(UINT mods, UINT vk);
+    static bool IsMouseHotkeyVk(UINT vk) {
+        return vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2;
+    }
     static bool SetStartupRegistry(bool enable);
     static bool GetStartupRegistry();
 };

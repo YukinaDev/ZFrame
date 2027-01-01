@@ -7,11 +7,28 @@
 #include <mutex>
 #include <string>
 
+namespace ABI {
+namespace Windows {
+namespace Graphics {
+namespace DirectX {
+namespace Direct3D11 {
+struct IDirect3DDevice;
+}
+}
+namespace Capture {
+struct IGraphicsCaptureItem;
+struct IDirect3D11CaptureFramePool;
+struct IGraphicsCaptureSession;
+}
+}
+}
+}
+
 namespace zframe {
 
 class D3DCapture {
 public:
-    D3DCapture() = default;
+    D3DCapture();
     ~D3DCapture();
 
     bool Initialize(bool needVideoProcessor, std::wstring& errMsg, const AppConfig* cfg = nullptr);
@@ -26,12 +43,10 @@ public:
     UINT                 GetVendorId()     const { return m_vendorId; }
     LUID                 GetAdapterLuid()  const { return m_adapterLuid; }
     const std::wstring&  GetAdapterName()  const { return m_adapterName; }
-    const RECT&          GetDesktopRect() const { return m_desktopRect; }
+    const RECT&          GetDesktopRect()  const { return m_desktopRect; }
+    bool                 IsWindowCapture() const { return m_useWgc; }
 
-    // Attempts to acquire a new frame from DXGI Desktop Duplication within timeoutMs.
-    // Returns true if a new frame was copied to m_lastBgraTex.
-    // Returns false with *outWasTimeout=true if no screen update happened (caller can reuse last frame).
-    // Auto-recreates duplication if DXGI_ERROR_ACCESS_LOST occurs.
+    // Attempts to acquire a new frame within timeoutMs (DXGI Desktop Duplication or WGC).
     bool AcquireFrame(UINT timeoutMs, bool* outWasTimeout = nullptr, bool* outFatalError = nullptr);
 
     // Converts m_lastBgraTex -> targetNv12Tex entirely on GPU via D3D11 VideoProcessor (BGRA Full -> NV12 BT.709 Studio).
@@ -44,6 +59,10 @@ public:
 
 private:
     bool InitDuplication(std::wstring& errMsg);
+    bool InitWgcCapture(HWND targetHwnd, std::wstring& errMsg);
+    bool AcquireWgcFrame(UINT timeoutMs, bool* outWasTimeout, bool* outFatalError);
+    void ResizeWgcResources(UINT newW, UINT newH);
+    void CloseWgc();
     bool InitVideoProcessor(std::wstring& errMsg);
 
     Microsoft::WRL::ComPtr<IDXGIAdapter1>          m_adapter;
@@ -51,6 +70,16 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device>           m_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext>    m_context;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> m_dupl;
+
+    // Pure-COM Windows Graphics Capture (window/process recording).
+    bool m_useWgc = false;
+    HWND m_wgcHwnd = nullptr;
+    INT32 m_wgcPoolW = 0;
+    INT32 m_wgcPoolH = 0;
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice> m_wgcDevice;
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>        m_wgcItem;
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool> m_wgcPool;
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession>     m_wgcSession;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D>        m_lastBgraTex;
     Microsoft::WRL::ComPtr<ID3D11VideoDevice>      m_videoDevice;

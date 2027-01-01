@@ -1,6 +1,8 @@
 #include "recorder.h"
 #include "error_log.h"
 #include "gpu_selector.h"
+#include "memory_trim.h"
+#include "window_list.h"
 #include <d3d10.h>
 #include <mmsystem.h>
 #include <cstring>
@@ -18,7 +20,7 @@ std::wstring BuildVideoPath(const AppConfig& cfg) {
     swprintf_s(file, L"ZFrame_%04u%02u%02u_%02u%02u%02u.mp4",
         st.wYear, st.wMonth, st.wDay,
         st.wHour, st.wMinute, st.wSecond);
-    return cfg.outputDir + L"\\" + file;
+    return AppConfig::JoinPath(cfg.outputDir, file);
 }
 } // namespace
 
@@ -151,6 +153,10 @@ void Recorder::ReleaseCrossGpuResources() {
     m_encNv12Staging.Reset();
     m_capNv12Staging.Reset();
     m_capNv12Gpu.Reset();
+    if (m_encodeContext) {
+        m_encodeContext->ClearState();
+        m_encodeContext->Flush();
+    }
     m_encodeContext.Reset();
     m_encodeDevice.Reset();
     m_crossGpu = false;
@@ -211,14 +217,29 @@ bool Recorder::Start(const AppConfig& cfg, std::wstring& errMsg, const std::wstr
     }
 
     m_cfg = cfg;
-    m_currentFile = customPath.empty() ? BuildVideoPath(cfg) : customPath;
+    m_activeSubfolder.clear();
     if (!customPath.empty()) {
+        m_currentFile = customPath;
         size_t slash = customPath.find_last_of(L"\\/");
         if (slash != std::wstring::npos) {
-            AppConfig::EnsureDirectoryExists(customPath.substr(0, slash));
+            if (!AppConfig::EnsureDirectoryForCapture(customPath.substr(0, slash), errMsg)) {
+                return false;
+            }
         }
     } else {
-        AppConfig::EnsureDirectoryExists(cfg.outputDir);
+        if (cfg.sortByAppFolder) {
+            HWND targetHwnd = (cfg.captureTarget == CaptureTargetMode::WindowProcess)
+                ? ResolveTargetWindow(cfg)
+                : GetForegroundWindow();
+            m_activeSubfolder = ResolveCaptureSubfolderName(targetHwnd);
+            m_cfg.outputDir = cfg.ResolveSaveDirectory(m_activeSubfolder);
+        } else {
+            m_cfg.outputDir = AppConfig::NormalizeDirectoryPath(cfg.outputDir);
+        }
+        if (!AppConfig::EnsureDirectoryForCapture(m_cfg.outputDir, errMsg)) {
+            return false;
+        }
+        m_currentFile = BuildVideoPath(m_cfg);
     }
 
     if (!m_capture.Initialize(true, errMsg, &m_cfg)) {
@@ -354,6 +375,10 @@ bool Recorder::Start(const AppConfig& cfg, std::wstring& errMsg, const std::wstr
     m_audioChunks.store(0);
     m_stopFlag.store(false);
     m_workerError.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_bookmarkMutex);
+        m_bookmarks.clear();
+    }
 
     if (hasAudio) {
         std::wstring audErr;
@@ -380,6 +405,23 @@ bool Recorder::Start(const AppConfig& cfg, std::wstring& errMsg, const std::wstr
     return true;
 }
 
+bool Recorder::AddBookmark(double& outSec, size_t& outCount) {
+    outSec = 0.0;
+    outCount = 0;
+    if (!m_recording.load() || m_qpcFreq <= 0) return false;
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    double sec = static_cast<double>(now.QuadPart - m_startQpc) / static_cast<double>(m_qpcFreq);
+    if (sec < 0.0) sec = 0.0;
+
+    std::lock_guard<std::mutex> lock(m_bookmarkMutex);
+    m_bookmarks.push_back(sec);
+    outSec = sec;
+    outCount = m_bookmarks.size();
+    return true;
+}
+
 RecordStats Recorder::Stop() {
     RecordStats stats;
     stats.filePath = m_currentFile;
@@ -393,6 +435,7 @@ RecordStats Recorder::Stop() {
     stats.actualCodec = m_activeCodec;
     stats.encoderName = m_activeEncoderName;
     stats.mftName = m_writer.GetActiveMftName();
+    stats.subfolder = m_activeSubfolder;
 
     if (!m_recording.load()) return stats;
 
@@ -408,6 +451,11 @@ RecordStats Recorder::Stop() {
         LogError(L"Mp4Writer", L"Finalize failed.", m_currentFile);
     }
     stats.workerError = m_workerError;
+    {
+        std::lock_guard<std::mutex> lock(m_bookmarkMutex);
+        stats.bookmarks = m_bookmarks;
+        m_bookmarks.clear();
+    }
 
     LARGE_INTEGER end{};
     QueryPerformanceCounter(&end);
@@ -423,6 +471,7 @@ RecordStats Recorder::Stop() {
     ReleaseCrossGpuResources();
     m_capture.Shutdown();
     m_recording.store(false);
+    TrimIdleMemory();
     return stats;
 }
 
