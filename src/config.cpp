@@ -296,11 +296,12 @@ bool AppConfig::GetStartupRegistry() {
 void AppConfig::ResolveOutputResolution(UINT srcW, UINT srcH, UINT& outW, UINT& outH) const {
     UINT w = srcW;
     UINT h = srcH;
+    bool isPreset = false;
     switch (resolutionMode) {
-    case ResolutionMode::UHD_4K:    w = 3840; h = 2160; break;
-    case ResolutionMode::QHD_1440p: w = 2560; h = 1440; break;
-    case ResolutionMode::FHD_1080p: w = 1920; h = 1080; break;
-    case ResolutionMode::HD_720p:   w = 1280; h = 720;  break;
+    case ResolutionMode::UHD_4K:    w = 3840; h = 2160; isPreset = true; break;
+    case ResolutionMode::QHD_1440p: w = 2560; h = 1440; isPreset = true; break;
+    case ResolutionMode::FHD_1080p: w = 1920; h = 1080; isPreset = true; break;
+    case ResolutionMode::HD_720p:   w = 1280; h = 720;  isPreset = true; break;
     case ResolutionMode::Custom:
         w = static_cast<UINT>(std::clamp(customWidth, 320, 7680));
         h = static_cast<UINT>(std::clamp(customHeight, 240, 4320));
@@ -308,6 +309,9 @@ void AppConfig::ResolveOutputResolution(UINT srcW, UINT srcH, UINT& outW, UINT& 
     case ResolutionMode::Native:
     default:
         break;
+    }
+    if (isPreset && srcH > srcW) {
+        std::swap(w, h);
     }
     w = std::clamp(w, 320u, 7680u) & ~1u;
     h = std::clamp(h, 240u, 4320u) & ~1u;
@@ -391,7 +395,8 @@ AppConfig AppConfig::Load() {
 
     cfg.outputDir = NormalizeDirectoryPath(ReadStr(ini, L"OutputDir", cfg.outputDir.c_str()));
     int ct = ReadInt(ini, L"CaptureTarget", static_cast<int>(cfg.captureTarget));
-    cfg.captureTarget = static_cast<CaptureTargetMode>(std::clamp(ct, 0, 1));
+    cfg.captureTarget = static_cast<CaptureTargetMode>(std::clamp(ct, 0, 2));
+    cfg.targetDisplayName = ReadStr(ini, L"TargetDisplay", L"");
     cfg.targetProcessName = ReadStr(ini, L"TargetProcess", L"");
     cfg.targetWindowTitle = ReadStr(ini, L"TargetWindowTitle", L"");
     int eb = ReadInt(ini, L"EncoderBackend", static_cast<int>(cfg.encoderBackend));
@@ -440,6 +445,7 @@ bool AppConfig::Save() const {
     std::wstring ini = GetIniPath();
     WriteStr(ini, L"OutputDir", NormalizeDirectoryPath(outputDir));
     WriteInt(ini, L"CaptureTarget", static_cast<int>(captureTarget));
+    WriteStr(ini, L"TargetDisplay", targetDisplayName);
     WriteStr(ini, L"TargetProcess", targetProcessName);
     WriteStr(ini, L"TargetWindowTitle", targetWindowTitle);
     WriteInt(ini, L"EncoderBackend", static_cast<int>(encoderBackend));

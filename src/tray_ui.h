@@ -36,10 +36,12 @@ private:
     void ShowSettingsWindow();
     void CloseSettingsWindow();
     void PopulateWindowCombo();
+    void PopulateDisplayCombo();
     void UpdateTargetControls();
     void UpdateResolutionControls();
     void UpdateRateControlControls();
     void UpdateSizeEstimate();
+    void GetPreviewDisplaySize(UINT& outW, UINT& outH) const;
     void BeginHotkeyCapture(int slot);
     void EndHotkeyCapture(bool restoreHotkeys);
     void ApplyCapturedHotkey(int slot, UINT mods, UINT vk);
@@ -88,6 +90,8 @@ private:
     std::vector<GpuAdapterInfo>       m_gpus;
     std::vector<CapturableWindowInfo> m_windows;
     std::vector<CapturableWindowInfo> m_menuWindows;
+    std::vector<DisplayMonitorInfo>   m_displays;
+    std::vector<DisplayMonitorInfo>   m_menuDisplays;
 };
 
 } // namespace zframe

@@ -1,4 +1,5 @@
 #include "screenshot.h"
+#include "window_list.h"
 #include <wincodec.h>
 #include <cstring>
 #include <vector>
@@ -182,11 +183,21 @@ void CopyOpaqueBgra(const uint8_t* src, UINT srcStride, UINT w, UINT h, std::vec
     }
 }
 
-bool CaptureBitBltBgra(std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH, std::wstring& err) {
+bool CaptureBitBltBgra(std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH, std::wstring& err, HMONITOR targetMonitor) {
+    HMONITOR mon = targetMonitor ? targetMonitor : GetCursorMonitor();
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    int srcX = 0, srcY = 0;
     int w = GetSystemMetrics(SM_CXSCREEN);
     int h = GetSystemMetrics(SM_CYSCREEN);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        srcX = mi.rcMonitor.left;
+        srcY = mi.rcMonitor.top;
+        w = mi.rcMonitor.right - mi.rcMonitor.left;
+        h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    }
     if (w <= 0 || h <= 0) {
-        err = L"Invalid primary display size.";
+        err = L"Invalid display size.";
         return false;
     }
 
@@ -212,7 +223,7 @@ bool CaptureBitBltBgra(std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH, st
     }
 
     HGDIOBJ old = SelectObject(hdcMem, hBmp);
-    BitBlt(hdcMem, 0, 0, w, h, hdcScreen, 0, 0, SRCCOPY | CAPTUREBLT);
+    BitBlt(hdcMem, 0, 0, w, h, hdcScreen, srcX, srcY, SRCCOPY | CAPTUREBLT);
     SelectObject(hdcMem, old);
 
     outW = static_cast<UINT>(w);
@@ -243,8 +254,10 @@ bool ExtractFromCapture(D3DCapture& cap, std::vector<uint8_t>& outBgra, UINT& ou
 
 } // namespace
 
-bool CaptureDesktopBgra(D3DCapture* activeCapture, std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH, std::wstring& err) {
-    if (activeCapture && !activeCapture->IsWindowCapture() && activeCapture->HasValidFrame()) {
+bool CaptureDesktopBgra(D3DCapture* activeCapture, std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH, std::wstring& err, HMONITOR targetMonitor) {
+    HMONITOR mon = targetMonitor ? targetMonitor : GetCursorMonitor();
+    if (activeCapture && !activeCapture->IsWindowCapture() && activeCapture->HasValidFrame() &&
+        activeCapture->GetMonitor() == mon) {
         if (ExtractFromCapture(*activeCapture, outBgra, outW, outH, err)) {
             return true;
         }
@@ -252,7 +265,7 @@ bool CaptureDesktopBgra(D3DCapture* activeCapture, std::vector<uint8_t>& outBgra
 
     D3DCapture cap;
     std::wstring dxErr;
-    if (cap.Initialize(false, dxErr)) {
+    if (cap.Initialize(false, dxErr, nullptr, mon)) {
         for (int attempt = 0; attempt < 5; ++attempt) {
             bool timeout = false, fatal = false;
             if (cap.AcquireFrame(200, &timeout, &fatal) && cap.HasValidFrame()) {
@@ -265,7 +278,7 @@ bool CaptureDesktopBgra(D3DCapture* activeCapture, std::vector<uint8_t>& outBgra
         }
     }
 
-    return CaptureBitBltBgra(outBgra, outW, outH, err);
+    return CaptureBitBltBgra(outBgra, outW, outH, err, mon);
 }
 
 ScreenshotResult SaveBgraBufferPublic(const AppConfig& cfg, const std::wstring& customPath,
@@ -331,11 +344,11 @@ ScreenshotResult SaveScreenshotFromCapture(D3DCapture& capture, const AppConfig&
     return SaveBgraBufferPublic(cfg, customPath, w, h, bgra.data(), w * 4, false);
 }
 
-ScreenshotResult TakeStandaloneScreenshot(const AppConfig& cfg, const std::wstring& customPath) {
+ScreenshotResult TakeStandaloneScreenshot(const AppConfig& cfg, const std::wstring& customPath, HMONITOR targetMonitor) {
     ScreenshotResult res;
     std::vector<uint8_t> bgra;
     UINT w = 0, h = 0;
-    if (!CaptureDesktopBgra(nullptr, bgra, w, h, res.error)) {
+    if (!CaptureDesktopBgra(nullptr, bgra, w, h, res.error, targetMonitor)) {
         return res;
     }
     return SaveBgraBufferPublic(cfg, customPath, w, h, bgra.data(), w * 4, false);

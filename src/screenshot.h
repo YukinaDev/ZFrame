@@ -15,8 +15,8 @@ struct ScreenshotResult {
     std::wstring error;
 };
 
-// Captures the primary display (or reuses an active D3DCapture) into a tightly packed opaque BGRA buffer.
-bool CaptureDesktopBgra(D3DCapture* activeCapture, std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH, std::wstring& err);
+// Captures the specified display (or active cursor display if null; reuses activeCapture when matching) into opaque BGRA.
+bool CaptureDesktopBgra(D3DCapture* activeCapture, std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH, std::wstring& err, HMONITOR targetMonitor = nullptr);
 
 // Saves a BGRA buffer via WIC (PNG/JPEG) and/or copies CF_DIB to clipboard.
 ScreenshotResult SaveBgraBufferPublic(const AppConfig& cfg, const std::wstring& customPath,
@@ -27,6 +27,6 @@ ScreenshotResult SaveBgraBufferPublic(const AppConfig& cfg, const std::wstring& 
 ScreenshotResult SaveScreenshotFromCapture(D3DCapture& capture, const AppConfig& cfg, const std::wstring& customPath = L"");
 
 // Standalone screenshot (uses short-lived D3DCapture with clean BitBlt fallback if desktop has no damage update).
-ScreenshotResult TakeStandaloneScreenshot(const AppConfig& cfg, const std::wstring& customPath = L"");
+ScreenshotResult TakeStandaloneScreenshot(const AppConfig& cfg, const std::wstring& customPath = L"", HMONITOR targetMonitor = nullptr);
 
 } // namespace zframe

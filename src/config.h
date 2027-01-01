@@ -43,8 +43,9 @@ enum class ResolutionMode : int {
 };
 
 enum class CaptureTargetMode : int {
-    FullScreen    = 0,
-    WindowProcess = 1
+    FullScreen      = 0, // Active Display (Follow Cursor)
+    WindowProcess   = 1,
+    SpecificDisplay = 2
 };
 
 enum class AfterRecordingAction : int {
@@ -57,6 +58,7 @@ struct AppConfig {
     std::wstring outputDir;
 
     CaptureTargetMode captureTarget = CaptureTargetMode::FullScreen;
+    std::wstring      targetDisplayName; // e.g. "\\\\.\\DISPLAY2" for SpecificDisplay
     std::wstring      targetProcessName;
     std::wstring      targetWindowTitle;
     HWND              targetHwnd    = nullptr; // runtime-only, not persisted

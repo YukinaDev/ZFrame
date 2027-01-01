@@ -1,5 +1,6 @@
 #include "region_capture.h"
 #include "memory_trim.h"
+#include "window_list.h"
 #include <objidl.h>
 #include <gdiplus.h>
 #include <algorithm>
@@ -737,11 +738,20 @@ void RenderAnnotatedRegion(const uint8_t* fullBgra, UINT fullW, UINT fullH,
     }
 }
 
-RegionCaptureResult RunRegionCapture(HINSTANCE hInst, const AppConfig& cfg) {
+RegionCaptureResult RunRegionCapture(HINSTANCE hInst, const AppConfig& cfg, HMONITOR targetMonitor) {
     RegionOverlay overlay;
     overlay.cfg = cfg;
 
-    if (!CaptureDesktopBgra(nullptr, overlay.baseBgra, overlay.screenW, overlay.screenH, overlay.result.error)) {
+    HMONITOR mon = targetMonitor ? targetMonitor : GetCursorMonitor();
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    int monLeft = 0, monTop = 0;
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        monLeft = mi.rcMonitor.left;
+        monTop  = mi.rcMonitor.top;
+    }
+
+    if (!CaptureDesktopBgra(nullptr, overlay.baseBgra, overlay.screenW, overlay.screenH, overlay.result.error, mon)) {
         return overlay.result;
     }
 
@@ -797,7 +807,7 @@ RegionCaptureResult RunRegionCapture(HINSTANCE hInst, const AppConfig& cfg) {
         cls,
         L"ZFrame Region Capture",
         WS_POPUP,
-        0, 0,
+        monLeft, monTop,
         static_cast<int>(overlay.screenW),
         static_cast<int>(overlay.screenH),
         nullptr, nullptr, hInst, nullptr
@@ -812,6 +822,9 @@ RegionCaptureResult RunRegionCapture(HINSTANCE hInst, const AppConfig& cfg) {
         overlay.result.error = L"Failed to create region overlay window.";
         return overlay.result;
     }
+
+    UINT winDpi = GetDpiForWindow(overlay.hwnd);
+    if (winDpi >= 96) overlay.dpi = winDpi;
 
     SetWindowDisplayAffinity(overlay.hwnd, WDA_EXCLUDEFROMCAPTURE);
     overlay.Render();

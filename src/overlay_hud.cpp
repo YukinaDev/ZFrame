@@ -1,4 +1,5 @@
 #include "overlay_hud.h"
+#include "window_list.h"
 #include <objidl.h>
 #include <gdiplus.h>
 #include <cmath>
@@ -124,22 +125,57 @@ void OverlayHud::Shutdown() {
     if (g_hud == this) g_hud = nullptr;
 }
 
+void OverlayHud::SetMonitor(HMONITOR mon) {
+    m_toastMonitor = mon;
+    if (!m_recording) {
+        m_badgeMonitor = mon;
+    }
+}
+
+void OverlayHud::GetMonitorRect(HMONITOR mon, RECT& outRect) const {
+    HMONITOR target = mon ? mon : GetCursorMonitor();
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (target && GetMonitorInfoW(target, &mi)) {
+        outRect = mi.rcMonitor;
+        return;
+    }
+    outRect = RECT{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+}
+
+UINT OverlayHud::RefreshDpiForWindow(HWND hwnd, const RECT& monRect) {
+    if (hwnd) {
+        SetWindowPos(hwnd, HWND_TOPMOST, monRect.left, monRect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+        UINT wDpi = GetDpiForWindow(hwnd);
+        if (wDpi >= 96) {
+            m_dpi = wDpi;
+            return m_dpi;
+        }
+    }
+    m_dpi = GetPrimaryDpi();
+    return m_dpi;
+}
+
 void OverlayHud::PositionBadge() {
     if (!m_badgeWnd) return;
-    int sw = GetSystemMetrics(SM_CXSCREEN);
+    RECT mr{};
+    GetMonitorRect(m_badgeMonitor, mr);
+    RefreshDpiForWindow(m_badgeWnd, mr);
     int s = Scale(18);
-    int x = sw - s - Scale(18);
-    int y = Scale(18);
+    int x = mr.right - s - Scale(18);
+    int y = mr.top + Scale(18);
     SetWindowPos(m_badgeWnd, HWND_TOPMOST, x, y, s, s, SWP_NOACTIVATE);
 }
 
 void OverlayHud::PositionToast() {
     if (!m_toastWnd) return;
-    int sw = GetSystemMetrics(SM_CXSCREEN);
+    RECT mr{};
+    GetMonitorRect(m_toastMonitor, mr);
+    RefreshDpiForWindow(m_toastWnd, mr);
     int w = Scale(296);
     int h = Scale(48);
-    int x = sw - w - Scale(18);
-    int y = Scale(44);
+    int x = mr.right - w - Scale(18);
+    int y = mr.top + Scale(44);
     SetWindowPos(m_toastWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 }
 
@@ -148,7 +184,7 @@ void OverlayHud::SetRecording(bool recording) {
     if (!m_badgeWnd) return;
 
     if (recording) {
-        m_dpi = GetPrimaryDpi();
+        m_badgeMonitor = m_toastMonitor ? m_toastMonitor : GetCursorMonitor();
         m_recStartMs = GetTickCount64();
         PositionBadge();
         RenderBadge();
@@ -167,7 +203,6 @@ void OverlayHud::SetRecording(bool recording) {
 
 void OverlayHud::ShowToast(ToastKind kind, const std::wstring& title, const std::wstring& subtitle, UINT durationMs) {
     if (!m_toastWnd) return;
-    m_dpi = GetPrimaryDpi();
     m_toastKind = kind;
     m_toastTitle = title;
     m_toastSub = subtitle;
@@ -184,10 +219,14 @@ void OverlayHud::ShowToast(ToastKind kind, const std::wstring& title, const std:
 void OverlayHud::RenderBadge() {
     if (!m_badgeWnd) return;
 
+    RECT mr{};
+    GetMonitorRect(m_badgeMonitor, mr);
+    UINT d = GetDpiForWindow(m_badgeWnd);
+    if (d >= 96) m_dpi = d;
+
     int s = Scale(18);
-    int sw = GetSystemMetrics(SM_CXSCREEN);
-    int xPos = sw - s - Scale(18);
-    int yPos = Scale(18);
+    int xPos = mr.right - s - Scale(18);
+    int yPos = mr.top + Scale(18);
 
     // Smooth 1.4s sine breathing pulse between alpha 105 and 255.
     double elapsedSec = static_cast<double>(GetTickCount64() - m_recStartMs) / 1000.0;
@@ -242,11 +281,15 @@ void OverlayHud::RenderBadge() {
 void OverlayHud::RenderToast(BYTE alpha) {
     if (!m_toastWnd) return;
 
+    RECT mr{};
+    GetMonitorRect(m_toastMonitor, mr);
+    UINT d = GetDpiForWindow(m_toastWnd);
+    if (d >= 96) m_dpi = d;
+
     int w = Scale(296);
     int h = Scale(48);
-    int sw = GetSystemMetrics(SM_CXSCREEN);
-    int xPos = sw - w - Scale(18);
-    int yPos = Scale(44);
+    int xPos = mr.right - w - Scale(18);
+    int yPos = mr.top + Scale(44);
 
     HDC screenDc = GetDC(nullptr);
     HDC memDc = CreateCompatibleDC(screenDc);

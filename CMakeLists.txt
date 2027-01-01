@@ -51,6 +51,7 @@ endif()
 
 target_link_libraries(ZFrame PRIVATE
     d3d11.lib
+    d3dcompiler.lib
     dxgi.lib
     mfplat.lib
     mfreadwrite.lib

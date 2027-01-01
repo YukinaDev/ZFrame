@@ -16,6 +16,21 @@ bool ExportTrimmedClip(const std::wstring& srcPath,
                        double endSec,
                        std::wstring& errMsg);
 
+// Benchmarks the hardware DXVA decoder path used by Clip Trimmer preview.
+bool BenchmarkTrimDecoder(const std::wstring& path,
+                          bool& outHwDxva,
+                          uint32_t& outFrames,
+                          double& outFps,
+                          std::wstring& errMsg);
+
+// Tests real-time paced MTA playback (seek + pre-roll + wall-clock pacing loop) without UI.
+bool TestTrimPlaybackPacing(const std::wstring& path,
+                            double startSec,
+                            double testDurSec,
+                            uint32_t& outPresented,
+                            double& outWallFps,
+                            std::wstring& errMsg);
+
 class ClipTrimmerWindow {
 public:
     ClipTrimmerWindow() = default;

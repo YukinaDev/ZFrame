@@ -35,6 +35,7 @@ enum MenuId : UINT {
     IDM_AUTOSTART       = 3008,
     IDM_EXIT            = 3009,
     IDM_TARGET_FULL     = 3100,
+    IDM_TARGET_DISP_BASE = 3110,
     IDM_TARGET_WIN_BASE = 3200
 };
 
@@ -71,7 +72,8 @@ enum CtrlId : int {
     IDC_WINDOW_REFRESH  = 4030,
     IDC_SORT_FOLDER     = 4031,
     IDC_SIZE_EST        = 4032,
-    IDC_AFTER_REC       = 4033
+    IDC_AFTER_REC       = 4033,
+    IDC_TARGET_LABEL    = 4034
 };
 
 TrayApp* g_app = nullptr;
@@ -135,6 +137,22 @@ std::wstring FormatModifierPreview(UINT mods) {
     if (mods & MOD_WIN)     preview += L"Win + ";
     preview += L"...";
     return preview;
+}
+
+std::wstring ResolveSubfolderForMonitor(HMONITOR mon) {
+    HWND fg = GetForegroundWindow();
+    if (fg && (!mon || MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) == mon)) {
+        return ResolveCaptureSubfolderName(fg);
+    }
+    POINT pt{};
+    if (GetCursorPos(&pt) && (!mon || MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) == mon)) {
+        HWND under = WindowFromPoint(pt);
+        if (under) under = GetAncestor(under, GA_ROOT);
+        if (under && (!mon || MonitorFromWindow(under, MONITOR_DEFAULTTONULL) == mon)) {
+            return ResolveCaptureSubfolderName(under);
+        }
+    }
+    return L"Desktop";
 }
 } // namespace
 
@@ -352,16 +370,18 @@ void TrayApp::ToggleAutoStart() {
 }
 
 void TrayApp::DoScreenshot() {
-    HWND targetHwnd = (m_recorder.IsRecording() && m_cfg.captureTarget == CaptureTargetMode::WindowProcess)
-        ? ResolveTargetWindow(m_cfg)
-        : GetForegroundWindow();
-    std::wstring sub = m_cfg.sortByAppFolder ? ResolveCaptureSubfolderName(targetHwnd) : L"";
+    HMONITOR mon = GetCursorMonitor();
+    m_hud.SetMonitor(mon);
+
+    bool reuseRec = m_recorder.IsRecording() && !m_recorder.IsWindowCapture() &&
+                    (m_recorder.GetCaptureMonitor() == mon);
+    std::wstring sub = m_cfg.sortByAppFolder ? ResolveSubfolderForMonitor(mon) : L"";
     AppConfig shotCfg = m_cfg;
     shotCfg.outputDir = m_cfg.ResolveSaveDirectory(sub);
 
-    ScreenshotResult r = m_recorder.IsRecording()
+    ScreenshotResult r = reuseRec
         ? m_recorder.CaptureScreenshotDuringRecording(shotCfg)
-        : TakeStandaloneScreenshot(shotCfg);
+        : TakeStandaloneScreenshot(shotCfg, L"", mon);
 
     if (r.ok) {
         if (m_cfg.showNotification) {
@@ -381,13 +401,15 @@ void TrayApp::DoScreenshot() {
 
 void TrayApp::DoRegionScreenshot() {
     if (m_regionBusy) return;
-    HWND fg = GetForegroundWindow();
-    std::wstring sub = m_cfg.sortByAppFolder ? ResolveCaptureSubfolderName(fg) : L"";
+    HMONITOR mon = GetCursorMonitor();
+    m_hud.SetMonitor(mon);
+
+    std::wstring sub = m_cfg.sortByAppFolder ? ResolveSubfolderForMonitor(mon) : L"";
     AppConfig regCfg = m_cfg;
     regCfg.outputDir = m_cfg.ResolveSaveDirectory(sub);
 
     m_regionBusy = true;
-    RegionCaptureResult r = RunRegionCapture(m_hInst, regCfg);
+    RegionCaptureResult r = RunRegionCapture(m_hInst, regCfg, mon);
     m_regionBusy = false;
 
     if (!r.cancelled) {
@@ -468,11 +490,13 @@ void TrayApp::DoOpenClipTrimmer() {
 void TrayApp::DoToggleRecord() {
     if (m_recorder.IsRecording()) {
         UnregisterBookmarkHotkey();
+        HMONITOR recMon = m_recorder.GetCaptureMonitor();
         RecordStats st = m_recorder.Stop();
         m_lastVideoPath = st.filePath;
         m_lastBookmarks = st.bookmarks;
         UpdateTrayIcon();
         m_hud.SetRecording(false);
+        if (recMon) m_hud.SetMonitor(recMon);
         if (m_cfg.showNotification) {
             if (!st.workerError.empty()) {
                 m_hud.ShowToast(ToastKind::Error, L"Recording finished with error", st.workerError, 3200);
@@ -499,6 +523,7 @@ void TrayApp::DoToggleRecord() {
         if (m_recorder.Start(m_cfg, err)) {
             RegisterBookmarkHotkey();
             UpdateTrayIcon();
+            m_hud.SetMonitor(m_recorder.GetCaptureMonitor());
             m_hud.SetRecording(true);
             if (m_cfg.showNotification) {
                 std::wstringstream ss;
@@ -506,13 +531,7 @@ void TrayApp::DoToggleRecord() {
                 if (m_cfg.captureTarget == CaptureTargetMode::WindowProcess && !m_cfg.targetProcessName.empty()) {
                     ss << m_cfg.targetProcessName;
                 } else {
-                    UINT outW = 0, outH = 0;
-                    m_cfg.ResolveOutputResolution(
-                        static_cast<UINT>(GetSystemMetrics(SM_CXSCREEN)),
-                        static_cast<UINT>(GetSystemMetrics(SM_CYSCREEN)),
-                        outW, outH
-                    );
-                    ss << outW << L"x" << outH;
+                    ss << m_recorder.GetOutputWidth() << L"x" << m_recorder.GetOutputHeight();
                 }
                 ss << L"  -  " << m_cfg.fps << L" FPS  -  " << m_recorder.GetActiveEncoderName();
                 std::wstring sub = m_recorder.GetActiveSubfolder();
@@ -520,15 +539,24 @@ void TrayApp::DoToggleRecord() {
                 m_hud.ShowToast(ToastKind::Recording, L"Recording started", ss.str(), 1800);
             }
         } else {
+            HMONITOR failMon = ResolveDisplayMonitor(m_cfg);
+            m_hud.SetMonitor(failMon);
+            UINT dispW = static_cast<UINT>(GetSystemMetrics(SM_CXSCREEN));
+            UINT dispH = static_cast<UINT>(GetSystemMetrics(SM_CYSCREEN));
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (failMon && GetMonitorInfoW(failMon, &mi)) {
+                dispW = static_cast<UINT>(mi.rcMonitor.right - mi.rcMonitor.left);
+                dispH = static_cast<UINT>(mi.rcMonitor.bottom - mi.rcMonitor.top);
+            }
             UINT outW = 0, outH = 0;
-            m_cfg.ResolveOutputResolution(
-                static_cast<UINT>(GetSystemMetrics(SM_CXSCREEN)),
-                static_cast<UINT>(GetSystemMetrics(SM_CYSCREEN)),
-                outW, outH
-            );
+            m_cfg.ResolveOutputResolution(dispW, dispH, outW, outH);
+            const wchar_t* targetName = (m_cfg.captureTarget == CaptureTargetMode::WindowProcess)
+                ? m_cfg.targetProcessName.c_str()
+                : (m_cfg.captureTarget == CaptureTargetMode::SpecificDisplay ? m_cfg.targetDisplayName.c_str() : L"ActiveDisplay");
             std::wstringstream ctx;
             ctx << L"gpu=" << (m_cfg.gpuAdapterId.empty() ? L"Auto" : m_cfg.gpuAdapterId)
-                << L" target=" << (m_cfg.captureTarget == CaptureTargetMode::WindowProcess ? m_cfg.targetProcessName : L"FullScreen")
+                << L" target=" << targetName
                 << L" backend=" << static_cast<int>(m_cfg.encoderBackend)
                 << L" codec=" << CodecShortName(m_cfg.codec)
                 << L" fps=" << m_cfg.fps
@@ -548,6 +576,7 @@ void TrayApp::OpenOutputFolder() {
 
 void TrayApp::ShowContextMenu() {
     m_cfg.startWithWindows = AppConfig::GetStartupRegistry();
+    m_menuDisplays = EnumerateDisplays();
     m_menuWindows = EnumerateCapturableWindows(false);
 
     HMENU menu = CreatePopupMenu();
@@ -565,7 +594,15 @@ void TrayApp::ShowContextMenu() {
 
     HMENU targetMenu = CreatePopupMenu();
     AppendMenuW(targetMenu, MF_STRING | (m_cfg.captureTarget == CaptureTargetMode::FullScreen ? MF_CHECKED : 0),
-                IDM_TARGET_FULL, L"Full Screen (Primary Display)");
+                IDM_TARGET_FULL, L"Active Display (Follow Cursor)");
+    size_t dispLimit = std::min<size_t>(m_menuDisplays.size(), 16);
+    for (size_t i = 0; i < dispLimit; ++i) {
+        const auto& d = m_menuDisplays[i];
+        bool checked = (m_cfg.captureTarget == CaptureTargetMode::SpecificDisplay) &&
+                       (m_cfg.targetDisplayName == d.deviceName);
+        AppendMenuW(targetMenu, MF_STRING | (checked ? MF_CHECKED : 0),
+                    IDM_TARGET_DISP_BASE + static_cast<UINT>(i), d.displayLabel.c_str());
+    }
     if (!m_menuWindows.empty()) {
         AppendMenuW(targetMenu, MF_SEPARATOR, 0, nullptr);
         size_t limit = std::min<size_t>(m_menuWindows.size(), 25);
@@ -609,7 +646,27 @@ void TrayApp::CloseSettingsWindow() {
     m_gpus.clear(); m_gpus.shrink_to_fit();
     m_mics.clear(); m_mics.shrink_to_fit();
     m_windows.clear(); m_windows.shrink_to_fit();
+    m_displays.clear(); m_displays.shrink_to_fit();
     ScheduleIdleTrim();
+}
+
+void TrayApp::PopulateDisplayCombo() {
+    if (!m_settings) return;
+    HWND cb = GetDlgItem(m_settings, IDC_WINDOW_COMBO);
+    if (!cb) return;
+
+    m_displays = EnumerateDisplays();
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+
+    int sel = -1;
+    for (size_t i = 0; i < m_displays.size(); ++i) {
+        SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(m_displays[i].displayLabel.c_str()));
+        if (sel < 0 && !m_cfg.targetDisplayName.empty() && m_displays[i].deviceName == m_cfg.targetDisplayName) {
+            sel = static_cast<int>(i);
+        }
+    }
+    if (sel < 0 && !m_displays.empty()) sel = 0;
+    if (sel >= 0) SendMessageW(cb, CB_SETCURSEL, sel, 0);
 }
 
 void TrayApp::PopulateWindowCombo() {
@@ -640,8 +697,27 @@ void TrayApp::UpdateTargetControls() {
     if (!m_settings) return;
     int sel = static_cast<int>(SendDlgItemMessageW(m_settings, IDC_TARGET_MODE, CB_GETCURSEL, 0, 0));
     bool isWin = (sel == static_cast<int>(CaptureTargetMode::WindowProcess));
-    EnableWindow(GetDlgItem(m_settings, IDC_WINDOW_COMBO), isWin ? TRUE : FALSE);
-    EnableWindow(GetDlgItem(m_settings, IDC_WINDOW_REFRESH), isWin ? TRUE : FALSE);
+    bool isDisp = (sel == static_cast<int>(CaptureTargetMode::SpecificDisplay));
+    SetDlgItemTextW(m_settings, IDC_TARGET_LABEL, isDisp ? L"Display:" : L"Window:");
+    if (isWin) PopulateWindowCombo();
+    else if (isDisp) PopulateDisplayCombo();
+    else SendDlgItemMessageW(m_settings, IDC_WINDOW_COMBO, CB_RESETCONTENT, 0, 0);
+    EnableWindow(GetDlgItem(m_settings, IDC_WINDOW_COMBO), (isWin || isDisp) ? TRUE : FALSE);
+    EnableWindow(GetDlgItem(m_settings, IDC_WINDOW_REFRESH), (isWin || isDisp) ? TRUE : FALSE);
+}
+
+void TrayApp::GetPreviewDisplaySize(UINT& outW, UINT& outH) const {
+    outW = static_cast<UINT>(GetSystemMetrics(SM_CXSCREEN));
+    outH = static_cast<UINT>(GetSystemMetrics(SM_CYSCREEN));
+    if (!m_settings) return;
+    int tSel = static_cast<int>(SendDlgItemMessageW(m_settings, IDC_TARGET_MODE, CB_GETCURSEL, 0, 0));
+    if (tSel == static_cast<int>(CaptureTargetMode::SpecificDisplay)) {
+        int dSel = static_cast<int>(SendDlgItemMessageW(m_settings, IDC_WINDOW_COMBO, CB_GETCURSEL, 0, 0));
+        if (dSel >= 0 && dSel < static_cast<int>(m_displays.size())) {
+            outW = m_displays[dSel].width;
+            outH = m_displays[dSel].height;
+        }
+    }
 }
 
 void TrayApp::UpdateResolutionControls() {
@@ -650,8 +726,8 @@ void TrayApp::UpdateResolutionControls() {
     auto mode = static_cast<ResolutionMode>(std::clamp(sel, 0, 5));
     bool isCustom = (mode == ResolutionMode::Custom);
 
-    UINT dispW = static_cast<UINT>(GetSystemMetrics(SM_CXSCREEN));
-    UINT dispH = static_cast<UINT>(GetSystemMetrics(SM_CYSCREEN));
+    UINT dispW = 0, dispH = 0;
+    GetPreviewDisplaySize(dispW, dispH);
     if (!isCustom) {
         AppConfig tmp = m_cfg;
         tmp.resolutionMode = mode;
@@ -701,8 +777,8 @@ void TrayApp::UpdateSizeEstimate() {
     tmp.captureSystemAudio = (SendDlgItemMessageW(m_settings, IDC_SYS_AUDIO, BM_GETCHECK, 0, 0) == BST_CHECKED);
     tmp.captureMic = (SendDlgItemMessageW(m_settings, IDC_MIC_ENABLE, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-    UINT dispW = static_cast<UINT>(GetSystemMetrics(SM_CXSCREEN));
-    UINT dispH = static_cast<UINT>(GetSystemMetrics(SM_CYSCREEN));
+    UINT dispW = 0, dispH = 0;
+    GetPreviewDisplaySize(dispW, dispH);
     SetDlgItemTextW(m_settings, IDC_SIZE_EST, tmp.EstimateSizeText(dispW, dispH).c_str());
 }
 
@@ -884,17 +960,17 @@ void TrayApp::ShowSettingsWindow() {
     make(L"EDIT", m_cfg.outputDir.c_str(), WS_BORDER | ES_AUTOHSCROLL, 128, 14, 282, 24, IDC_DIR_EDIT);
     make(L"BUTTON", L"Browse...", BS_PUSHBUTTON, 418, 14, 68, 24, IDC_DIR_BROWSE);
 
-    // Record Target & Window selector
+    // Record Target & Window / Display selector
     make(L"STATIC", L"Capture Target:", 0, 16, 51, 108, 20, -1);
     HWND cbTarget = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 128, 48, 358, 120, IDC_TARGET_MODE);
-    SendMessageW(cbTarget, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Full Screen (Primary Display)"));
+    SendMessageW(cbTarget, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Active Display (Follow Cursor)"));
     SendMessageW(cbTarget, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Specific Window / Process (WGC)"));
+    SendMessageW(cbTarget, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Specific Display"));
     SendMessageW(cbTarget, CB_SETCURSEL, static_cast<WPARAM>(m_cfg.captureTarget), 0);
 
-    make(L"STATIC", L"Window:", 0, 16, 85, 108, 20, -1);
+    make(L"STATIC", L"Window:", 0, 16, 85, 108, 20, IDC_TARGET_LABEL);
     make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 128, 82, 282, 220, IDC_WINDOW_COMBO);
     make(L"BUTTON", L"Refresh", BS_PUSHBUTTON, 418, 82, 68, 24, IDC_WINDOW_REFRESH);
-    PopulateWindowCombo();
     UpdateTargetControls();
 
     // GPU selector
@@ -1071,13 +1147,19 @@ void TrayApp::SaveSettingsFromUI() {
     m_cfg.outputDir = normDir;
 
     int targetSel = static_cast<int>(SendDlgItemMessageW(m_settings, IDC_TARGET_MODE, CB_GETCURSEL, 0, 0));
-    m_cfg.captureTarget = static_cast<CaptureTargetMode>(std::clamp(targetSel, 0, 1));
+    m_cfg.captureTarget = static_cast<CaptureTargetMode>(std::clamp(targetSel, 0, 2));
     if (m_cfg.captureTarget == CaptureTargetMode::WindowProcess) {
         int winSel = static_cast<int>(SendDlgItemMessageW(m_settings, IDC_WINDOW_COMBO, CB_GETCURSEL, 0, 0));
         if (winSel >= 0 && winSel < static_cast<int>(m_windows.size())) {
             m_cfg.targetHwnd = m_windows[winSel].hwnd;
             m_cfg.targetProcessName = m_windows[winSel].processName;
             m_cfg.targetWindowTitle = m_windows[winSel].title;
+        }
+    } else if (m_cfg.captureTarget == CaptureTargetMode::SpecificDisplay) {
+        m_cfg.targetHwnd = nullptr;
+        int dSel = static_cast<int>(SendDlgItemMessageW(m_settings, IDC_WINDOW_COMBO, CB_GETCURSEL, 0, 0));
+        if (dSel >= 0 && dSel < static_cast<int>(m_displays.size())) {
+            m_cfg.targetDisplayName = m_displays[dSel].deviceName;
         }
     } else {
         m_cfg.targetHwnd = nullptr;
@@ -1216,7 +1298,20 @@ LRESULT CALLBACK TrayApp::MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_app->m_cfg.captureTarget = CaptureTargetMode::FullScreen;
             g_app->m_cfg.targetHwnd = nullptr;
             if (g_app->m_cfg.showNotification) {
-                g_app->m_hud.ShowToast(ToastKind::Success, L"Record target changed", L"Full Screen (Primary Display)");
+                g_app->m_hud.SetMonitor(GetCursorMonitor());
+                g_app->m_hud.ShowToast(ToastKind::Success, L"Record target changed", L"Active Display (Follow Cursor)");
+            }
+        } else if (id >= IDM_TARGET_DISP_BASE && id < IDM_TARGET_WIN_BASE) {
+            size_t idx = id - IDM_TARGET_DISP_BASE;
+            if (idx < g_app->m_menuDisplays.size()) {
+                const auto& d = g_app->m_menuDisplays[idx];
+                g_app->m_cfg.captureTarget = CaptureTargetMode::SpecificDisplay;
+                g_app->m_cfg.targetDisplayName = d.deviceName;
+                g_app->m_cfg.targetHwnd = nullptr;
+                if (g_app->m_cfg.showNotification) {
+                    g_app->m_hud.SetMonitor(d.hMonitor);
+                    g_app->m_hud.ShowToast(ToastKind::Success, L"Record target changed", d.displayLabel);
+                }
             }
         } else if (id >= IDM_TARGET_WIN_BASE && id < IDM_TARGET_WIN_BASE + 100) {
             size_t idx = id - IDM_TARGET_WIN_BASE;
@@ -1271,10 +1366,22 @@ LRESULT CALLBACK TrayApp::SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
         case IDC_TARGET_MODE:
-            if (code == CBN_SELCHANGE) g_app->UpdateTargetControls();
+            if (code == CBN_SELCHANGE) {
+                g_app->UpdateTargetControls();
+                g_app->UpdateResolutionControls();
+                g_app->UpdateSizeEstimate();
+            }
+            return 0;
+        case IDC_WINDOW_COMBO:
+            if (code == CBN_SELCHANGE) {
+                g_app->UpdateResolutionControls();
+                g_app->UpdateSizeEstimate();
+            }
             return 0;
         case IDC_WINDOW_REFRESH:
-            g_app->PopulateWindowCombo();
+            g_app->UpdateTargetControls();
+            g_app->UpdateResolutionControls();
+            g_app->UpdateSizeEstimate();
             return 0;
         case IDC_RES_COMBO:
             if (code == CBN_SELCHANGE) {

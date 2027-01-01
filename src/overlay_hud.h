@@ -20,6 +20,7 @@ public:
     bool Initialize(HINSTANCE hInst);
     void Shutdown();
 
+    void SetMonitor(HMONITOR mon);
     void SetRecording(bool recording);
     void ShowToast(ToastKind kind, const std::wstring& title, const std::wstring& subtitle, UINT durationMs = 2000);
 
@@ -27,6 +28,8 @@ private:
     static LRESULT CALLBACK BadgeWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK ToastWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
+    void GetMonitorRect(HMONITOR mon, RECT& outRect) const;
+    UINT RefreshDpiForWindow(HWND hwnd, const RECT& monRect);
     void RenderBadge();
     void RenderToast(BYTE alpha);
     void PositionBadge();
@@ -38,6 +41,8 @@ private:
     HWND      m_toastWnd   = nullptr;
     ULONG_PTR m_gdiplusTok = 0;
 
+    HMONITOR  m_toastMonitor = nullptr;
+    HMONITOR  m_badgeMonitor = nullptr;
     bool      m_recording  = false;
     ULONGLONG m_recStartMs = 0;
 

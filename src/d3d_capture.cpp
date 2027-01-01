@@ -1,6 +1,7 @@
 #include "d3d_capture.h"
 #include "window_list.h"
 #include <d3d10.h>
+#include <d3dcompiler.h>
 #include <unknwn.h>
 #include <inspectable.h>
 #include <roapi.h>
@@ -58,7 +59,17 @@ void D3DCapture::Shutdown() {
     m_vpEnum.Reset();
     m_videoContext.Reset();
     m_videoDevice.Reset();
+    m_rotSrcSrv.Reset();
+    m_rotSrcTex.Reset();
+    m_rotCb.Reset();
+    m_rotPs.Reset();
+    m_rotVs.Reset();
+    m_lastBgraRtv.Reset();
     m_lastBgraTex.Reset();
+    m_rotSrcW = 0;
+    m_rotSrcH = 0;
+    m_rotSrcFmt = DXGI_FORMAT_UNKNOWN;
+    m_rotation = DXGI_MODE_ROTATION_IDENTITY;
     m_dupl.Reset();
     if (m_context) {
         m_context->ClearState();
@@ -75,15 +86,16 @@ void D3DCapture::Shutdown() {
     m_outHeight = 0;
     m_vendorId = 0;
     m_adapterLuid = LUID{};
+    m_monitor = nullptr;
 }
 
-bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const AppConfig* cfg) {
+bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const AppConfig* cfg, HMONITOR overrideMonitor) {
     Shutdown();
     m_needVideoProcessor = needVideoProcessor;
 
     bool wantWindow = (cfg && cfg->captureTarget == CaptureTargetMode::WindowProcess);
     HWND targetHwnd = nullptr;
-    HMONITOR targetMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR targetMon = nullptr;
 
     if (wantWindow) {
         targetHwnd = ResolveTargetWindow(*cfg);
@@ -91,8 +103,16 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
             errMsg = L"Target window or process is not running or is minimized.";
             return false;
         }
-        HMONITOR winMon = MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTOPRIMARY);
-        if (winMon) targetMon = winMon;
+        targetMon = MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTONEAREST);
+    } else if (overrideMonitor) {
+        targetMon = overrideMonitor;
+    } else if (cfg) {
+        targetMon = ResolveDisplayMonitor(*cfg);
+    } else {
+        targetMon = GetCursorMonitor();
+    }
+    if (!targetMon) {
+        targetMon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
     }
 
     ComPtr<IDXGIFactory1> factory;
@@ -150,6 +170,11 @@ bool D3DCapture::Initialize(bool needVideoProcessor, std::wstring& errMsg, const
     if (foundOutput) {
         foundOutput.As(&m_output1);
         m_desktopRect = foundOutDesc.DesktopCoordinates;
+        m_monitor = foundOutDesc.Monitor;
+        m_rotation = foundOutDesc.Rotation;
+    } else {
+        m_monitor = targetMon;
+        m_rotation = DXGI_MODE_ROTATION_IDENTITY;
     }
 
     DXGI_ADAPTER_DESC1 desc{};
@@ -263,6 +288,176 @@ bool D3DCapture::InitDuplication(std::wstring& errMsg) {
         errMsg = ss.str();
         return false;
     }
+    DXGI_OUTDUPL_DESC dd{};
+    m_dupl->GetDesc(&dd);
+    if (dd.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
+        m_rotation = dd.Rotation;
+    }
+    if (m_rotation != DXGI_MODE_ROTATION_IDENTITY && m_rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
+        if (!InitRotationPipeline(errMsg)) {
+            m_dupl.Reset();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool D3DCapture::InitRotationPipeline(std::wstring& errMsg) {
+    if (!m_device || !m_lastBgraTex) {
+        errMsg = L"Rotation pipeline requires initialized device and BGRA target texture.";
+        return false;
+    }
+
+    if (!m_lastBgraRtv) {
+        HRESULT hr = m_device->CreateRenderTargetView(m_lastBgraTex.Get(), nullptr, &m_lastBgraRtv);
+        if (FAILED(hr)) {
+            std::wstringstream ss;
+            ss << L"CreateRenderTargetView for rotation failed (0x" << std::hex << hr << L").";
+            errMsg = ss.str();
+            return false;
+        }
+    }
+
+    if (!m_rotVs) {
+        // Clockwise fullscreen triangle (front-facing under default D3D11 cull-back rasterizer).
+        static const char* kVsSrc =
+            "float4 main(uint id : SV_VertexID) : SV_Position {\n"
+            "    float2 pos = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0);\n"
+            "    return float4(pos, 0.0, 1.0);\n"
+            "}\n";
+        ComPtr<ID3DBlob> vsBlob, errBlob;
+        HRESULT hr = D3DCompile(kVsSrc, std::strlen(kVsSrc), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, &errBlob);
+        if (FAILED(hr) || !vsBlob) {
+            errMsg = L"Failed to compile rotation vertex shader.";
+            return false;
+        }
+        hr = m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_rotVs);
+        if (FAILED(hr)) {
+            errMsg = L"CreateVertexShader for rotation failed.";
+            return false;
+        }
+    }
+
+    if (!m_rotPs) {
+        static const char* kPsSrc =
+            "Texture2D<float4> srcTex : register(t0);\n"
+            "cbuffer Params : register(b0) { uint rotMode; uint3 pad; };\n"
+            "float4 main(float4 pos : SV_Position) : SV_Target {\n"
+            "    uint sw, sh;\n"
+            "    srcTex.GetDimensions(sw, sh);\n"
+            "    uint dx = (uint)pos.x;\n"
+            "    uint dy = (uint)pos.y;\n"
+            "    uint sx = dx;\n"
+            "    uint sy = dy;\n"
+            "    if (rotMode == 2) {\n"
+            "        sx = dy;\n"
+            "        sy = sh - 1 - dx;\n"
+            "    } else if (rotMode == 3) {\n"
+            "        sx = sw - 1 - dx;\n"
+            "        sy = sh - 1 - dy;\n"
+            "    } else if (rotMode == 4) {\n"
+            "        sx = sw - 1 - dy;\n"
+            "        sy = dx;\n"
+            "    }\n"
+            "    return srcTex.Load(int3(sx, sy, 0));\n"
+            "}\n";
+        ComPtr<ID3DBlob> psBlob, errBlob;
+        HRESULT hr = D3DCompile(kPsSrc, std::strlen(kPsSrc), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psBlob, &errBlob);
+        if (FAILED(hr) || !psBlob) {
+            errMsg = L"Failed to compile rotation pixel shader.";
+            return false;
+        }
+        hr = m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_rotPs);
+        if (FAILED(hr)) {
+            errMsg = L"CreatePixelShader for rotation failed.";
+            return false;
+        }
+    }
+
+    UINT cbData[4] = { static_cast<UINT>(m_rotation), 0, 0, 0 };
+    if (!m_rotCb) {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = sizeof(cbData);
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA init{ cbData, 0, 0 };
+        HRESULT hr = m_device->CreateBuffer(&bd, &init, &m_rotCb);
+        if (FAILED(hr)) {
+            errMsg = L"CreateBuffer for rotation params failed.";
+            return false;
+        }
+    } else {
+        m_context->UpdateSubresource(m_rotCb.Get(), 0, nullptr, cbData, 0, 0);
+    }
+
+    return true;
+}
+
+bool D3DCapture::RotateFrameToLastTex(ID3D11Texture2D* frameTex) {
+    if (!frameTex || !m_context || !m_lastBgraRtv || !m_rotVs || !m_rotPs || !m_rotCb) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC fDesc{};
+    frameTex->GetDesc(&fDesc);
+    if (fDesc.Width == 0 || fDesc.Height == 0) return false;
+
+    if (!m_rotSrcTex || !m_rotSrcSrv || m_rotSrcW != fDesc.Width || m_rotSrcH != fDesc.Height || m_rotSrcFmt != fDesc.Format) {
+        m_rotSrcSrv.Reset();
+        m_rotSrcTex.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = fDesc.Width;
+        td.Height = fDesc.Height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fDesc.Format;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_rotSrcTex))) {
+            return false;
+        }
+        if (FAILED(m_device->CreateShaderResourceView(m_rotSrcTex.Get(), nullptr, &m_rotSrcSrv))) {
+            m_rotSrcTex.Reset();
+            return false;
+        }
+        m_rotSrcW = fDesc.Width;
+        m_rotSrcH = fDesc.Height;
+        m_rotSrcFmt = fDesc.Format;
+    }
+
+    m_context->CopyResource(m_rotSrcTex.Get(), frameTex);
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = 0.0f;
+    vp.TopLeftY = 0.0f;
+    vp.Width = static_cast<float>(m_width);
+    vp.Height = static_cast<float>(m_height);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+
+    ID3D11RenderTargetView* rtv = m_lastBgraRtv.Get();
+    ID3D11ShaderResourceView* srv = m_rotSrcSrv.Get();
+    ID3D11Buffer* cb = m_rotCb.Get();
+
+    m_context->OMSetRenderTargets(1, &rtv, nullptr);
+    m_context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    m_context->OMSetDepthStencilState(nullptr, 0);
+    m_context->RSSetViewports(1, &vp);
+    m_context->RSSetState(nullptr);
+    m_context->IASetInputLayout(nullptr);
+    m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    m_context->VSSetShader(m_rotVs.Get(), nullptr, 0);
+    m_context->PSSetShader(m_rotPs.Get(), nullptr, 0);
+    m_context->PSSetConstantBuffers(0, 1, &cb);
+    m_context->PSSetShaderResources(0, 1, &srv);
+    m_context->Draw(3, 0);
+
+    // Unbind SRV and RTV immediately so VideoProcessorBlt can safely read m_lastBgraTex.
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    m_context->PSSetShaderResources(0, 1, &nullSrv);
+    m_context->OMSetRenderTargets(1, &nullRtv, nullptr);
     return true;
 }
 
@@ -594,9 +789,21 @@ bool D3DCapture::AcquireFrame(UINT timeoutMs, bool* outWasTimeout, bool* outFata
             ComPtr<ID3D11Texture2D> frameTex;
             if (SUCCEEDED(res.As(&frameTex))) {
                 std::lock_guard<std::mutex> lock(m_frameMutex);
-                m_context->CopyResource(m_lastBgraTex.Get(), frameTex.Get());
-                m_hasFrame = true;
-                copied = true;
+                bool needRotate = (m_rotation != DXGI_MODE_ROTATION_IDENTITY && m_rotation != DXGI_MODE_ROTATION_UNSPECIFIED);
+                if (needRotate) {
+                    if (RotateFrameToLastTex(frameTex.Get())) {
+                        m_hasFrame = true;
+                        copied = true;
+                    }
+                } else {
+                    D3D11_TEXTURE2D_DESC fDesc{};
+                    frameTex->GetDesc(&fDesc);
+                    if (fDesc.Width == m_width && fDesc.Height == m_height) {
+                        m_context->CopyResource(m_lastBgraTex.Get(), frameTex.Get());
+                        m_hasFrame = true;
+                        copied = true;
+                    }
+                }
             }
         } else if (outWasTimeout) {
             *outWasTimeout = true;

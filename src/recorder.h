@@ -44,6 +44,10 @@ public:
 
     bool IsRecording() const { return m_recording.load(); }
     bool AddBookmark(double& outSec, size_t& outCount);
+    HMONITOR     GetCaptureMonitor() const { return m_capture.GetMonitor(); }
+    bool         IsWindowCapture() const { return m_capture.IsWindowCapture(); }
+    UINT         GetOutputWidth() const { return m_capture.GetOutputWidth(); }
+    UINT         GetOutputHeight() const { return m_capture.GetOutputHeight(); }
     std::wstring GetCurrentFile() const { return m_currentFile; }
     std::wstring GetActiveSubfolder() const { return m_activeSubfolder; }
     std::wstring GetActiveEncoderName() const { return m_activeEncoderName; }

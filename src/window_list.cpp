@@ -172,7 +172,76 @@ BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lp) {
     ctx->list.push_back(std::move(info));
     return TRUE;
 }
+struct MonitorEnumCtx {
+    std::vector<DisplayMonitorInfo> list;
+};
+
+BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC, LPRECT, LPARAM lp) {
+    auto* ctx = reinterpret_cast<MonitorEnumCtx*>(lp);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMon, &mi)) return TRUE;
+
+    LONG w = mi.rcMonitor.right - mi.rcMonitor.left;
+    LONG h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (w <= 0 || h <= 0) return TRUE;
+
+    DisplayMonitorInfo info;
+    info.hMonitor = hMon;
+    info.deviceName = mi.szDevice;
+    info.bounds = mi.rcMonitor;
+    info.width = static_cast<UINT>(w);
+    info.height = static_cast<UINT>(h);
+    info.isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    ctx->list.push_back(std::move(info));
+    return TRUE;
+}
 } // namespace
+
+std::vector<DisplayMonitorInfo> EnumerateDisplays() {
+    MonitorEnumCtx ctx;
+    EnumDisplayMonitors(nullptr, nullptr, EnumMonitorsProc, reinterpret_cast<LPARAM>(&ctx));
+
+    std::sort(ctx.list.begin(), ctx.list.end(), [](const DisplayMonitorInfo& a, const DisplayMonitorInfo& b) {
+        if (a.isPrimary != b.isPrimary) return a.isPrimary;
+        if (a.bounds.left != b.bounds.left) return a.bounds.left < b.bounds.left;
+        return a.bounds.top < b.bounds.top;
+    });
+
+    for (size_t i = 0; i < ctx.list.size(); ++i) {
+        auto& d = ctx.list[i];
+        std::wstring label = L"Display " + std::to_wstring(i + 1);
+        if (d.isPrimary) label += L" (Primary)";
+        label += L" - " + std::to_wstring(d.width) + L"x" + std::to_wstring(d.height);
+        if (d.height > d.width) label += L" Portrait";
+        d.displayLabel = std::move(label);
+    }
+    return ctx.list;
+}
+
+HMONITOR GetCursorMonitor() {
+    POINT pt{};
+    if (!GetCursorPos(&pt)) {
+        pt.x = 0;
+        pt.y = 0;
+    }
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    if (!mon) mon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    return mon;
+}
+
+HMONITOR ResolveDisplayMonitor(const AppConfig& cfg) {
+    if (cfg.captureTarget == CaptureTargetMode::SpecificDisplay && !cfg.targetDisplayName.empty()) {
+        std::wstring want = ToLower(cfg.targetDisplayName);
+        auto displays = EnumerateDisplays();
+        for (const auto& d : displays) {
+            if (ToLower(d.deviceName) == want) {
+                return d.hMonitor;
+            }
+        }
+    }
+    return GetCursorMonitor();
+}
 
 std::vector<CapturableWindowInfo> EnumerateCapturableWindows(bool includeSelf) {
     EnumCtx ctx;

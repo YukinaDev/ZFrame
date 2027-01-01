@@ -218,6 +218,10 @@ bool Recorder::Start(const AppConfig& cfg, std::wstring& errMsg, const std::wstr
 
     m_cfg = cfg;
     m_activeSubfolder.clear();
+    HMONITOR captureMon = (cfg.captureTarget == CaptureTargetMode::WindowProcess)
+        ? nullptr
+        : ResolveDisplayMonitor(cfg);
+
     if (!customPath.empty()) {
         m_currentFile = customPath;
         size_t slash = customPath.find_last_of(L"\\/");
@@ -228,9 +232,24 @@ bool Recorder::Start(const AppConfig& cfg, std::wstring& errMsg, const std::wstr
         }
     } else {
         if (cfg.sortByAppFolder) {
-            HWND targetHwnd = (cfg.captureTarget == CaptureTargetMode::WindowProcess)
-                ? ResolveTargetWindow(cfg)
-                : GetForegroundWindow();
+            HWND targetHwnd = nullptr;
+            if (cfg.captureTarget == CaptureTargetMode::WindowProcess) {
+                targetHwnd = ResolveTargetWindow(cfg);
+            } else {
+                HWND fg = GetForegroundWindow();
+                if (fg && MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) == captureMon) {
+                    targetHwnd = fg;
+                } else {
+                    POINT pt{};
+                    if (GetCursorPos(&pt) && MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) == captureMon) {
+                        HWND under = WindowFromPoint(pt);
+                        if (under) under = GetAncestor(under, GA_ROOT);
+                        if (under && MonitorFromWindow(under, MONITOR_DEFAULTTONULL) == captureMon) {
+                            targetHwnd = under;
+                        }
+                    }
+                }
+            }
             m_activeSubfolder = ResolveCaptureSubfolderName(targetHwnd);
             m_cfg.outputDir = cfg.ResolveSaveDirectory(m_activeSubfolder);
         } else {
@@ -242,7 +261,7 @@ bool Recorder::Start(const AppConfig& cfg, std::wstring& errMsg, const std::wstr
         m_currentFile = BuildVideoPath(m_cfg);
     }
 
-    if (!m_capture.Initialize(true, errMsg, &m_cfg)) {
+    if (!m_capture.Initialize(true, errMsg, &m_cfg, captureMon)) {
         return false;
     }
 

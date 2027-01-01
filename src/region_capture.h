@@ -39,7 +39,7 @@ void RenderAnnotatedRegion(const uint8_t* fullBgra, UINT fullW, UINT fullH,
                            RECT cropRect, const std::vector<AnnotItem>& items,
                            std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH);
 
-// Launches the modal fullscreen region snipping + annotation overlay.
-RegionCaptureResult RunRegionCapture(HINSTANCE hInst, const AppConfig& cfg);
+// Launches the modal fullscreen region snipping + annotation overlay on the given monitor (or cursor monitor if null).
+RegionCaptureResult RunRegionCapture(HINSTANCE hInst, const AppConfig& cfg, HMONITOR targetMonitor = nullptr);
 
 } // namespace zframe

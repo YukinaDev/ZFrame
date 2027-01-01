@@ -31,7 +31,7 @@ public:
     D3DCapture();
     ~D3DCapture();
 
-    bool Initialize(bool needVideoProcessor, std::wstring& errMsg, const AppConfig* cfg = nullptr);
+    bool Initialize(bool needVideoProcessor, std::wstring& errMsg, const AppConfig* cfg = nullptr, HMONITOR overrideMonitor = nullptr);
     void Shutdown();
 
     ID3D11Device*        GetDevice()       const { return m_device.Get(); }
@@ -42,6 +42,7 @@ public:
     UINT                 GetOutputHeight() const { return m_outHeight; }
     UINT                 GetVendorId()     const { return m_vendorId; }
     LUID                 GetAdapterLuid()  const { return m_adapterLuid; }
+    HMONITOR             GetMonitor()      const { return m_monitor; }
     const std::wstring&  GetAdapterName()  const { return m_adapterName; }
     const RECT&          GetDesktopRect()  const { return m_desktopRect; }
     bool                 IsWindowCapture() const { return m_useWgc; }
@@ -59,6 +60,8 @@ public:
 
 private:
     bool InitDuplication(std::wstring& errMsg);
+    bool InitRotationPipeline(std::wstring& errMsg);
+    bool RotateFrameToLastTex(ID3D11Texture2D* frameTex);
     bool InitWgcCapture(HWND targetHwnd, std::wstring& errMsg);
     bool AcquireWgcFrame(UINT timeoutMs, bool* outWasTimeout, bool* outFatalError);
     void ResizeWgcResources(UINT newW, UINT newH);
@@ -82,6 +85,17 @@ private:
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession>     m_wgcSession;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D>        m_lastBgraTex;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_lastBgraRtv;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader>     m_rotVs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader>      m_rotPs;
+    Microsoft::WRL::ComPtr<ID3D11Buffer>           m_rotCb;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>        m_rotSrcTex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_rotSrcSrv;
+    UINT               m_rotSrcW   = 0;
+    UINT               m_rotSrcH   = 0;
+    DXGI_FORMAT        m_rotSrcFmt = DXGI_FORMAT_UNKNOWN;
+    DXGI_MODE_ROTATION m_rotation  = DXGI_MODE_ROTATION_IDENTITY;
+
     Microsoft::WRL::ComPtr<ID3D11VideoDevice>      m_videoDevice;
     Microsoft::WRL::ComPtr<ID3D11VideoContext>     m_videoContext;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> m_vpEnum;
@@ -94,6 +108,7 @@ private:
     UINT         m_outHeight = 0;
     UINT         m_vendorId  = 0;
     LUID         m_adapterLuid{};
+    HMONITOR     m_monitor   = nullptr;
     RECT         m_desktopRect{};
     std::wstring m_adapterName;
     bool         m_hasFrame = false;

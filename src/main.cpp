@@ -14,6 +14,7 @@
 #include <shellapi.h>
 #include <mfapi.h>
 #include <mfreadwrite.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 #include <fstream>
 #include <iterator>
@@ -115,6 +116,41 @@ uint64_t FileSizeBytes(const std::wstring& path) {
     return (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
 }
 
+bool ImageHasNonBlackPixels(const std::wstring& path) {
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
+        return false;
+    }
+    ComPtr<IWICBitmapDecoder> dec;
+    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec))) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, &frame))) return false;
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(wic->CreateFormatConverter(&conv))) return false;
+    if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+    UINT w = 0, h = 0;
+    if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0) return false;
+    UINT stride = w * 4;
+    std::vector<uint8_t> buf(static_cast<size_t>(stride) * h);
+    if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(buf.size()), buf.data()))) {
+        return false;
+    }
+    uint64_t nonZero = 0;
+    for (UINT y = 0; y < h; y += 8) {
+        const uint8_t* row = buf.data() + static_cast<size_t>(y) * stride;
+        for (UINT x = 0; x < w; x += 8) {
+            if (row[x * 4 + 0] > 4 || row[x * 4 + 1] > 4 || row[x * 4 + 2] > 4) {
+                if (++nonZero >= 32) return true;
+            }
+        }
+    }
+    return false;
+}
+
 int RunSelfTest(const std::wstring& outDir) {
     zframe::AppConfig::EnsureDirectoryExists(outDir);
     std::wstring reportPath = outDir + L"\\selftest_report.txt";
@@ -149,6 +185,16 @@ int RunSelfTest(const std::wstring& outDir) {
     }
     rep << L"[AutoGpu] id=\"" << autoGpu.id << L"\" name=\"" << autoGpu.name << L"\"\n";
 
+    auto displays = zframe::EnumerateDisplays();
+    rep << L"[Displays] count=" << displays.size() << L"\n";
+    for (const auto& d : displays) {
+        rep << L"  - dev=\"" << d.deviceName << L"\""
+            << L" primary=" << (d.isPrimary ? 1 : 0)
+            << L" bounds=" << d.bounds.left << L"," << d.bounds.top << L"," << d.bounds.right << L"," << d.bounds.bottom
+            << L" size=" << d.width << L"x" << d.height
+            << L" label=\"" << d.displayLabel << L"\"\n";
+    }
+
     EnumerateHardwareVideoEncoders(rep);
 
     // 1. Minimal pulsing red dot HUD + Screenshot test (verifies WDA_EXCLUDEFROMCAPTURE)
@@ -172,6 +218,8 @@ int RunSelfTest(const std::wstring& outDir) {
     // 2. Multi-GPU / multi-backend recording tests (2 seconds each)
     auto runTest = [&](const std::wstring& gpuId, zframe::EncoderBackend backend, zframe::VideoCodec codec,
                        zframe::ResolutionMode resMode, int fps, const wchar_t* name, const wchar_t* file, bool expectCrossGpu) {
+        cfg.captureTarget = displays.empty() ? zframe::CaptureTargetMode::FullScreen : zframe::CaptureTargetMode::SpecificDisplay;
+        cfg.targetDisplayName = displays.empty() ? L"" : displays[0].deviceName;
         cfg.gpuAdapterId = gpuId;
         cfg.encoderBackend = backend;
         cfg.codec = codec;
@@ -233,6 +281,68 @@ int RunSelfTest(const std::wstring& outDir) {
         }
     }
 
+    // 2a. Dual-monitor screenshot & recording verification (when 2+ monitors are connected)
+    if (displays.size() >= 2) {
+        const auto& d2 = displays[1];
+        std::wstring d2ShotPath = outDir + L"\\test_display2_shot.png";
+        auto d2Shot = zframe::TakeStandaloneScreenshot(cfg, d2ShotPath, d2.hMonitor);
+        bool d2NonBlack = d2Shot.ok && ImageHasNonBlackPixels(d2ShotPath);
+        bool d2ShotOk = d2Shot.ok && d2NonBlack && d2Shot.width == d2.width && d2Shot.height == d2.height && (FileSizeBytes(d2ShotPath) > 0);
+        rep << L"[Display2_Screenshot] ok=" << (d2ShotOk ? 1 : 0)
+            << L" nonBlack=" << (d2NonBlack ? 1 : 0)
+            << L" dev=\"" << d2.deviceName << L"\""
+            << L" expect=" << d2.width << L"x" << d2.height
+            << L" got=" << d2Shot.width << L"x" << d2Shot.height
+            << L" bytes=" << FileSizeBytes(d2ShotPath)
+            << L" err=\"" << d2Shot.error << L"\"\n";
+        if (!d2ShotOk) exitCode = 1;
+
+        zframe::AppConfig d2Cfg = cfg;
+        d2Cfg.captureTarget = zframe::CaptureTargetMode::SpecificDisplay;
+        d2Cfg.targetDisplayName = d2.deviceName;
+        d2Cfg.gpuAdapterId.clear();
+        d2Cfg.encoderBackend = zframe::EncoderBackend::Auto;
+        d2Cfg.codec = zframe::VideoCodec::HEVC;
+        d2Cfg.resolutionMode = zframe::ResolutionMode::Native;
+        d2Cfg.fps = 60;
+        std::wstring d2VidPath = outDir + L"\\test_display2_record.mp4";
+        zframe::Recorder rec;
+        std::wstring d2Err;
+        if (rec.Start(d2Cfg, d2Err, d2VidPath)) {
+            Sleep(1500);
+            auto st = rec.Stop();
+            UINT dw = 0, dh = 0;
+            int vs = 0, as = 0;
+            std::wstring rErr;
+            bool readOk = VerifyMp4WithSourceReader(d2VidPath, dw, dh, vs, as, rErr);
+            bool d2RecOk = readOk && st.width == d2.width && st.height == d2.height && dw == d2.width && dh == d2.height && st.framesEncoded >= 20 && FileSizeBytes(d2VidPath) > 100000;
+            rep << L"[Display2_Record] ok=" << (d2RecOk ? 1 : 0)
+                << L" dev=\"" << d2.deviceName << L"\""
+                << L" res=" << st.width << L"x" << st.height
+                << L" frames=" << st.framesEncoded
+                << L" avgFps=" << std::fixed << std::setprecision(1) << st.avgFps
+                << L" readOk=" << (readOk ? 1 : 0)
+                << L" readRes=" << dw << L"x" << dh
+                << L" bytes=" << FileSizeBytes(d2VidPath)
+                << L" readErr=\"" << rErr << L"\"\n";
+            if (!d2RecOk) exitCode = 1;
+        } else {
+            rep << L"[Display2_Record] START FAILED: dev=\"" << d2.deviceName << L"\" err=\"" << d2Err << L"\"\n";
+            exitCode = 1;
+        }
+    }
+
+    // 2a-bis. Portrait preset orientation swap check
+    {
+        zframe::AppConfig pCfg = cfg;
+        pCfg.resolutionMode = zframe::ResolutionMode::FHD_1080p;
+        UINT pw = 0, ph = 0;
+        pCfg.ResolveOutputResolution(1440, 2560, pw, ph);
+        bool portOk = (pw == 1080 && ph == 1920);
+        rep << L"[PortraitPreset] ok=" << (portOk ? 1 : 0) << L" got=" << pw << L"x" << ph << L"\n";
+        if (!portOk) exitCode = 1;
+    }
+
     // 2b. Built-in lossless Clip Trimmer verification (AV1 + HEVC stream copy)
     {
         auto testTrim = [&](const wchar_t* label, const wchar_t* srcName, const wchar_t* dstName) {
@@ -255,6 +365,38 @@ int RunSelfTest(const std::wstring& outDir) {
         };
         testTrim(L"AV1",  L"test_auto_nvenc_av1_120fps.mp4",  L"test_trimmed_av1.mp4");
         testTrim(L"HEVC", L"test_auto_nvenc_hevc_120fps.mp4", L"test_trimmed_hevc.mp4");
+    }
+
+    // 2b-bis. Clip Trimmer DXVA hardware decoder benchmark (AV1 + HEVC)
+    {
+        auto testDecode = [&](const wchar_t* label, const wchar_t* fileName) {
+            std::wstring path = outDir + L"\\" + fileName;
+            bool hwDxva = false;
+            uint32_t frames = 0;
+            double fps = 0.0;
+            std::wstring dErr;
+            bool ok = zframe::BenchmarkTrimDecoder(path, hwDxva, frames, fps, dErr);
+            rep << L"[TrimDecode_" << label << L"] ok=" << (ok ? 1 : 0)
+                << L" hwDxva=" << (hwDxva ? 1 : 0)
+                << L" frames=" << frames
+                << L" fps=" << std::fixed << std::setprecision(1) << fps
+                << L" err=\"" << dErr << L"\"\n";
+            if (!ok || frames < 100 || fps < 60.0) exitCode = 1;
+        };
+        testDecode(L"AV1",  L"test_auto_nvenc_av1_120fps.mp4");
+        testDecode(L"HEVC", L"test_auto_nvenc_hevc_120fps.mp4");
+
+        // Real-time paced playback test (seek to 0.5s + pre-roll + 1.0s wall-clock pacing)
+        std::wstring av1Path = outDir + L"\\test_auto_nvenc_av1_120fps.mp4";
+        uint32_t presented = 0;
+        double wallFps = 0.0;
+        std::wstring pErr;
+        bool pOk = zframe::TestTrimPlaybackPacing(av1Path, 0.5, 1.0, presented, wallFps, pErr);
+        rep << L"[TrimPlayback_AV1] ok=" << (pOk ? 1 : 0)
+            << L" presented=" << presented
+            << L" wallFps=" << std::fixed << std::setprecision(1) << wallFps
+            << L" err=\"" << pErr << L"\"\n";
+        if (!pOk || presented < 80 || wallFps < 80.0) exitCode = 1;
     }
 
     // 2c. Live video size estimator check

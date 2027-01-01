@@ -18,14 +18,14 @@ It runs silently in the system tray as a single standalone executable with no ru
 - **Crash-Resilient Output**: Uses fragmented MP4 (`fMP4`) where supported by Windows Media Foundation so recordings remain readable after unexpected termination.
 - **Dual WASAPI Audio Mixing**: Captures system/game audio (WASAPI Loopback) and optional microphone input simultaneously, resampled to 48 kHz stereo with soft limiting and encoded to 256 kbps AAC.
 - **Lossless Screenshots & Region Snipping**: Captures native display resolution to PNG (lossless) or JPEG (95%), optionally copying to the clipboard. Also includes an interactive region capture overlay with quick annotation tools (`Pen`, `Marker`, `Box`, `Arrow`, `Blur/Mosaic`, 5 color swatches, `Undo`, `Copy`, `Save`). Safe to trigger while recording.
-- **Full Screen or Window / Process Recording**: Record either the primary display (`DXGI Desktop Duplication`) or a specific open window/process (`Windows Graphics Capture`), selectable from Settings or the tray `Record Target` submenu.
+- **Full Screen, Multi-Monitor, or Window / Process Recording**: Record the **Active Display (Follow Cursor)** by default, pin a **Specific Display** (including vertical/portrait monitors with automatic preset orientation swapping), or capture a specific open window/process (`Windows Graphics Capture`). Full screenshots, region capture, and floating HUD indicators all follow the active monitor with per-monitor DPI scaling. Select targets from Settings or the tray `Record Target` submenu.
 - **Press-to-Bind Custom Hotkeys (Keyboard & Mouse)**: Click any hotkey button in Settings to bind single keys, modifier combos (`Ctrl`/`Alt`/`Shift`/`Win` + key), or mouse buttons (`Mouse Mid`, `Mouse 4`, `Mouse 5`, standalone or with modifiers via zero-overhead Raw Input) for Full Screenshot, Region Screenshot, Record, and Bookmark (`Backspace` clears, `Esc` cancels).
 - **Rate Control Field Locking**: Automatically disables `Mbps` in `CQP` mode and disables `CQP` in `VBR` mode to avoid confusion.
 - **Path Normalization & Write Validation**: Normalizes forward slashes, repeated backslashes, quotes, and drive roots (`C:\`), and checks folder write permissions before saving or recording (warning clearly when Windows blocks writes to protected locations such as `C:\` root).
 - **Low Idle Memory Usage**: Shuts down Media Foundation after recording finalizes, clears D3D11 contexts, releases transient UI lists, and trims the process working set when idle.
 - **Minimal Visual Indicators**: Displays a subtle click-through pulsing red dot in the top-right corner while recording and brief auto-fading toast notifications showing the active encoder. Both are excluded from screenshots and recordings via `WDA_EXCLUDEFROMCAPTURE`. No audio alerts and no DLL injection.
 - **Start with Windows (System Tray)**: Toggle directly from the tray context menu or Settings dialog. Launches silently into the system tray using the `--tray` flag (and automatically clears legacy `NVSnap` startup entries).
-- **Built-in Clip Trimmer & Recording Bookmarks**: Review recordings and export multiple lossless MP4 clips (stream copy, no re-encoding) from a single session via `Trim Last Recording...` or `Open Clip Trimmer...` in the tray menu. Includes audio preview, timeline scrubbing, draggable `In`/`Out` handles, yellow bookmark markers, `Open Folder`, `Open File...`, and confirmed `Delete Original` (closes the trimmer automatically after deletion). The Bookmark hotkey (default `Alt + F8`) is registered only while recording and stored purely in RAM.
+- **Built-in Clip Trimmer & Recording Bookmarks**: Review recordings and export multiple lossless MP4 clips (stream copy, no re-encoding) from a single session via `Trim Last Recording...` or `Open Clip Trimmer...` in the tray menu. Uses a dedicated MTA hardware-accelerated DXVA video decoder paired with a D3D11 VideoProcessor SwapChain (`DXGI_SWAP_EFFECT_FLIP_DISCARD`), a separate audio thread with a deeper `waveOut` ring buffer and post-seek pre-roll sync, and flicker-free clipped controls (`WS_CLIPCHILDREN`) for smooth playback even when maximized. Includes audio preview, timeline scrubbing, draggable `In`/`Out` handles, yellow bookmark markers, `Open Folder`, `Open File...`, and confirmed `Delete Original` (closes the trimmer automatically after deletion). The Bookmark hotkey (default `Alt + F8`) is registered only while recording and stored purely in RAM.
 - **Live Output Size Estimate**: Displays estimated MB/min and GB/hr in Settings as you adjust codec, FPS, resolution, rate control (`VBR`/`CQP`), and audio.
 - **Automatic App / Game Subfolder Sorting**: Optionally organizes screenshots and recordings into `<OutputDir>\<AppOrGameName>\` (or `<OutputDir>\Desktop\` for the desktop/shell), using PE version metadata and window titles for generic engine executables (such as `*-Win64-Shipping.exe`) without game hooking or external databases.
 - **Minimal Disk Activity**: Configuration is written only when you explicitly click Save in Settings (where folder write permissions are checked once). Active screenshots and recordings write directly to their single output file with no `.tmp` probe files, no gallery database, thumbnail cache, or telemetry log. When running error-free, no log file is written at all.
@@ -34,7 +34,7 @@ It runs silently in the system tray as a single standalone executable with no ru
 ## Architecture
 
 ```text
-Primary Display (DXGI Output)
+Active / Selected Display (DXGI Output, with GPU rotation for portrait displays)
     |
     |  IDXGIOutputDuplication
     v
@@ -88,7 +88,8 @@ Settings are stored in `settings.ini` alongside `ZFrame.exe`. The file is create
 | `OutputDir` | Destination folder for screenshots and videos (normalized) | `%USERPROFILE%\Videos\ZFrame` |
 | `AfterRecording` | `0` = Do nothing (open from Tray), `1` = Open Trimmer if Bookmarked, `2` = Always open Clip Trimmer | `0` |
 | `SortByAppFolder` | Auto-sort captures into `Desktop` or app/game subfolders (`0`/`1`) | `1` |
-| `CaptureTarget` | `0` = Full Screen (Primary Display), `1` = Specific Window / Process | `0` |
+| `CaptureTarget` | `0` = Active Display (Follow Cursor), `1` = Specific Window / Process, `2` = Specific Display | `0` |
+| `TargetDisplay` | Display device name for `CaptureTarget=2` (e.g. `\\.\DISPLAY2`) | `""` |
 | `TargetProcess` | Executable basename for window/process target (e.g. `chrome.exe`) | `""` |
 | `TargetWindowTitle` | Preferred window title for disambiguating multi-window processes | `""` |
 | `GpuAdapter` | Reboot-stable GPU ID (`VVVV:DDDD:Name`), or empty for Auto priority | `""` |
@@ -146,7 +147,6 @@ Results are written to `selftest_report.txt` in the specified output directory, 
 ## Known Limitations
 
 - SDR capture only (no HDR-to-SDR tone mapping or 10-bit P010 pipeline yet).
-- Captures the primary display monitor.
 - Audio tracks (system audio and microphone) are mixed into a single stereo AAC stream.
 - On some Windows builds, Media Foundation's fragmented MP4 muxer rejects Annex-B HEVC sequence headers; ZFrame automatically falls back to standard MP4 for HEVC while preserving `fMP4` for AV1 and H.264.
 - When manually selecting a secondary GPU that does not own the primary monitor, frames pass through NV12 staging memory across PCIe/system RAM, which carries higher bandwidth overhead than same-GPU zero-copy mode.
